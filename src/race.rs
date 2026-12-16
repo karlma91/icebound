@@ -9,7 +9,7 @@ use crate::{
 };
 
 // Bump when the simulation or input encoding changes.
-pub const RULES: u16 = 4;
+pub const RULES: u16 = 5;
 pub const HZ: u32 = 120;
 pub const FIXED_DT: f32 = 1. / HZ as f32;
 const MAX_TICKS: u32 = 600 * HZ;

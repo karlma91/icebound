@@ -5,7 +5,7 @@ use crate::text::{draw_text, measure_text};
 use crate::{
     award::{Medal, padlock},
     gates::Gates,
-    map::{Edge, PLAYER_EYE_HEIGHT, SkateMap, TILE_SIZE, TileKind, WallKind, wall_segment},
+    map::{Edge, SkateMap, TILE_SIZE, TileKind, WallKind, wall_segment},
     physics::{CarveRating, Player},
     records::{GhostSample, sample_ghost},
     replay::ReplayRun,
@@ -15,19 +15,60 @@ use crate::{
 
 const RENDER_DISTANCE: f32 = 360.0;
 const MAX_REPLAY_PATH_SEGMENTS: usize = 2_400;
+// How quickly the chase camera swings round behind the skater, per second.
+const CHASE_RATE: f32 = 6.5;
+const CHASE_SNAP_DISTANCE: f32 = 80.0;
+
+/// Smooth-follow camera. The mouse steers the skater; the camera trails the
+/// heading, so a carve shows as the skater turning ahead of the view.
+#[derive(Clone, Copy, Default)]
+pub struct ChaseCamera {
+    yaw: f32,
+    anchor: Vec3,
+    live: bool,
+}
+
+impl ChaseCamera {
+    pub fn follow(&mut self, position: Vec3, yaw: f32, delta: f32) {
+        if self.live && position.distance(self.anchor) < CHASE_SNAP_DISTANCE {
+            self.yaw += turn_gap(self.yaw, yaw) * (1.0 - (-CHASE_RATE * delta).exp());
+        } else {
+            // First frame, restart, respawn or replay seek: cut, do not swing.
+            self.yaw = yaw;
+            self.live = true;
+        }
+        self.anchor = position;
+    }
+
+    fn lean(&self, player: &Player) -> f32 {
+        let carve = turn_gap(self.yaw, player.yaw) * (player.speed() / 10.0).min(1.0);
+        (carve * 1.7).clamp(-0.6, 0.6)
+    }
+}
+
+fn turn_gap(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
 
 pub fn draw_world(
     map: &SkateMap,
     player: &Player,
+    chase: &ChaseCamera,
     gates: &Gates,
     ghost: Option<GhostSample>,
     elapsed: f32,
     fov: u16,
 ) {
     clear_background(Color::from_rgba(10, 21, 31, 255));
+    let ahead = vec3(chase.yaw.cos(), 0.0, chase.yaw.sin());
+    // Looking up or down raises or lowers the camera around the skater.
+    let tilt = (0.3 - player.pitch * 0.6).clamp(0.06, 1.25);
+    let distance = 5.2 + (player.speed() * 0.03).min(2.5);
+    let focus = player.position + vec3(0.0, 1.25, 0.0);
     set_camera(&Camera3D {
-        position: player.position + vec3(0.0, PLAYER_EYE_HEIGHT, 0.0),
-        target: player.position + vec3(0.0, PLAYER_EYE_HEIGHT, 0.0) + player.view_forward() * 10.0,
+        position: focus - ahead * distance * tilt.cos() + Vec3::Y * distance * tilt.sin(),
+        target: focus + ahead * 3.0,
         up: vec3(0.0, 1.0, 0.0),
         fovy: f32::from(fov).to_radians(),
         z_near: 0.08,
@@ -108,6 +149,120 @@ pub fn draw_world(
     {
         draw_ghost(sample);
     }
+    if player.vertical_speed == 0.0 {
+        model_push(Mat4::from_translation(player.position) * Mat4::from_rotation_y(-player.yaw));
+        draw_cube(
+            vec3(0.05, 0.02, 0.0),
+            vec3(1.5, 0.01, 0.4),
+            None,
+            Color::new(0.0, 0.03, 0.08, 0.2),
+        );
+        model_pop();
+    }
+    draw_skater(
+        player.position,
+        player.yaw,
+        chase.lean(player),
+        SkaterKit {
+            suit: color_u8!(22, 36, 66, 255),
+            trim: CYAN,
+            helmet: AMBER,
+            blade: color_u8!(228, 242, 252, 255),
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+struct SkaterKit {
+    suit: Color,
+    trim: Color,
+    helmet: Color,
+    blade: Color,
+}
+
+fn model_push(matrix: Mat4) {
+    unsafe { get_internal_gl() }
+        .quad_gl
+        .push_model_matrix(matrix);
+}
+
+fn model_pop() {
+    unsafe { get_internal_gl() }.quad_gl.pop_model_matrix();
+}
+
+/// A box between two points of the skater's side profile (x ahead, y up).
+fn limb(from: Vec2, to: Vec2, z: f32, thickness: f32, width: f32, color: Color) {
+    let middle = (from + to) * 0.5;
+    let span = to - from;
+    model_push(
+        Mat4::from_translation(vec3(middle.x, middle.y, z))
+            * Mat4::from_rotation_z(span.y.atan2(span.x)),
+    );
+    draw_cube(
+        Vec3::ZERO,
+        vec3(span.length() + thickness * 0.5, thickness, width),
+        None,
+        color,
+    );
+    model_pop();
+}
+
+/// A tucked skater balanced on one long blade, both boots in line.
+fn draw_skater(position: Vec3, yaw: f32, lean: f32, kit: SkaterKit) {
+    // Local x runs along the blade, y up, z to the skater's right.
+    model_push(
+        Mat4::from_translation(position)
+            * Mat4::from_rotation_y(-yaw)
+            * Mat4::from_rotation_x(lean),
+    );
+    draw_cube(
+        vec3(0.05, 0.06, 0.0),
+        vec3(1.7, 0.09, 0.045),
+        None,
+        kit.blade,
+    );
+    limb(
+        vec2(0.88, 0.06),
+        vec2(1.02, 0.17),
+        0.0,
+        0.07,
+        0.045,
+        kit.blade,
+    );
+    draw_cube(vec3(0.0, 0.15, 0.0), vec3(1.2, 0.07, 0.09), None, kit.trim);
+    for boot in [0.3, -0.3] {
+        draw_cube(
+            vec3(boot, 0.28, 0.0),
+            vec3(0.34, 0.2, 0.16),
+            None,
+            kit.helmet,
+        );
+    }
+    let hip = vec2(0.0, 0.98);
+    let neck = vec2(0.52, 1.36);
+    for (ankle, knee, z) in [
+        (vec2(0.28, 0.36), vec2(0.5, 0.74), 0.06),
+        (vec2(-0.3, 0.36), vec2(-0.06, 0.68), -0.06),
+    ] {
+        limb(ankle, knee, z, 0.14, 0.15, kit.suit);
+        limb(knee, hip, z, 0.17, 0.17, kit.suit);
+    }
+    limb(hip, neck, 0.0, 0.27, 0.42, kit.suit);
+    limb(vec2(0.1, 1.2), vec2(0.42, 1.43), 0.0, 0.06, 0.12, kit.trim);
+    for side in [-0.25, 0.25] {
+        limb(
+            vec2(0.46, 1.32),
+            vec2(0.14, 1.2),
+            side,
+            0.11,
+            0.11,
+            kit.suit,
+        );
+        limb(vec2(0.14, 1.2), vec2(-0.2, 1.2), side, 0.1, 0.1, kit.trim);
+    }
+    draw_cube(vec3(0.66, 1.5, 0.0), Vec3::splat(0.26), None, kit.helmet);
+    draw_cube(vec3(0.77, 1.5, 0.0), vec3(0.07, 0.1, 0.22), None, kit.suit);
+    model_pop();
 }
 
 fn draw_edge_wall(x: usize, z: usize, edge: Edge, kind: WallKind, brightness: f32) {
@@ -156,25 +311,18 @@ pub fn draw_replay_comparison_ghost(sample: GhostSample, run_index: usize) {
 }
 
 fn draw_ghost_colored(sample: GhostSample, base: Color) {
-    let position = vec3(sample.x, sample.y, sample.z);
-    let color = Color::new(base.r, base.g, base.b, 0.28);
-    draw_cube(
-        position + vec3(0.0, 0.8, 0.0),
-        vec3(0.55, 1.35, 0.45),
-        None,
-        color,
-    );
-    draw_cube(
-        position + vec3(0.0, 1.62, 0.0),
-        vec3(0.48, 0.48, 0.48),
-        None,
-        Color::new(base.r, base.g, base.b, 0.42),
-    );
-    let direction = vec3(sample.yaw.cos(), 0.0, sample.yaw.sin());
-    draw_line_3d(
-        position + vec3(0.0, 0.1, 0.0),
-        position + vec3(0.0, 0.1, 0.0) + direction * 1.8,
-        Color::new(base.r, base.g, base.b, 0.58),
+    let body = Color::new(base.r, base.g, base.b, 0.28);
+    let bright = Color::new(base.r, base.g, base.b, 0.5);
+    draw_skater(
+        vec3(sample.x, sample.y, sample.z),
+        sample.yaw,
+        0.0,
+        SkaterKit {
+            suit: body,
+            trim: bright,
+            helmet: bright,
+            blade: bright,
+        },
     );
 }
 
@@ -399,7 +547,7 @@ fn draw_first_person_replay_button() {
         if hovered { WHITE } else { SKYBLUE },
     );
     draw_centered_text(
-        "FIRST-PERSON REPLAY",
+        "CHASE CAM REPLAY",
         rect.x + rect.w * 0.5,
         rect.y + 31.0,
         16.0,
@@ -757,7 +905,6 @@ fn draw_inputs(sample: GhostSample, y: f32) {
 pub fn draw_replay_hud(sample: GhostSample, label: &str, duration: f32, complete: bool) {
     set_default_camera();
     draw_inputs(sample, screen_height() - 232.);
-    draw_crosshair(screen_width() * 0.5, screen_height() * 0.5);
     draw_text_shadow("REPLAY", 30.0, 46.0, 32.0, SKYBLUE);
     draw_text(
         label,
@@ -863,7 +1010,6 @@ pub fn draw_play_hud(player: &Player, state: HudState) {
     let width = screen_width();
     let height = screen_height();
 
-    draw_crosshair(width * 0.5, height * 0.5);
     let open = state.gates.open(state.elapsed);
     let tint = if open { MINT } else { AMBER };
     let panel = Color::new(0.018, 0.062, 0.13, 0.9);
@@ -1192,7 +1338,8 @@ pub fn draw_centered_notice(title: &str, subtitle: &str, color: Color) {
     set_default_camera();
     let width = 500.0_f32.min(screen_width() - 50.0);
     let x = (screen_width() - width) * 0.5;
-    let y = screen_height() * 0.59;
+    // High enough to leave the skater in view.
+    let y = screen_height() * 0.2;
     draw_rectangle(x, y, width, 110.0, Color::new(0.015, 0.035, 0.055, 0.86));
     draw_rectangle_lines(x, y, width, 110.0, 2.0, color);
     draw_centered_text(title, screen_width() * 0.5, y + 44.0, 30.0, color);
@@ -1302,14 +1449,6 @@ fn carve_gradient_mirrors_replay_colors_around_ideal() {
             );
         }
     }
-}
-
-fn draw_crosshair(x: f32, y: f32) {
-    let color = Color::new(0.80, 0.95, 1.0, 0.72);
-    draw_line(x - 9.0, y, x - 3.0, y, 2.0, color);
-    draw_line(x + 3.0, y, x + 9.0, y, 2.0, color);
-    draw_line(x, y - 9.0, x, y - 3.0, 2.0, color);
-    draw_line(x, y + 3.0, x, y + 9.0, 2.0, color);
 }
 
 fn draw_text_shadow(text: &str, x: f32, y: f32, size: f32, color: Color) {

@@ -1,6 +1,6 @@
 # Icebound
 
-Icebound is a lightweight Rust first-person ice-skating time trial. It combines momentum, carving, an in-game grid editor, checkpoints, ghosts, replay analysis, local times and verified online leaderboards.
+Icebound is a lightweight Rust third-person ice-skating time trial. It combines momentum, carving, an in-game grid editor, checkpoints, ghosts, replay analysis, local times and verified online leaderboards.
 
 ## Play with server-verified rankings
 
@@ -26,7 +26,7 @@ The server listens only on loopback by default. Set `ICEBOUND_HOST` (for example
 
 ## Play in a browser without rankings
 
-Open `target/icebound.html` directly in a desktop browser with WebGL and WebAssembly. The file is self-contained. Press Enter to select the first course and hold W to start. Click the game for mouse capture if needed. A/D and Q/E work without mouse lock. Browsers may use the first Esc to release the pointer and pause; click to resume or press Esc again for the menu.
+Open `target/icebound.html` directly in a desktop browser with WebGL and WebAssembly. The file is self-contained. Press Enter to select the first course and hold W to start. Click the game for mouse capture if needed. Steering needs the mouse lock. Browsers may use the first Esc to release the pointer and pause; click to resume or press Esc again for the menu.
 
 Campaign progress, settings, the editor's custom maps, and local records are stored in IndexedDB for this browser and origin, separately from the desktop game. Some browsers restrict storage on local files; serve the web build over HTTP for a consistent save location. **F6** downloads the latest run finished in this tab as JSON for the native verifier. Audio starts after a key or mouse gesture. Nothing is sent to a server.
 
@@ -59,9 +59,8 @@ cargo run --release -- --editor
 
 | Input | Action |
 | --- | --- |
-| Mouse | Look and set the carve direction |
+| Mouse | Steer the blade and set the carve. The chase camera swings round behind you; moving the mouse up or down lowers or raises it. |
 | `W` / `S` | Skate forward / brake. Only `W` without `S` starts the clock. |
-| `A` or `Q` / `D` or `E` | Turn left / right at the ideal rate; mouse motion adds on top. Aliases do not stack. |
 | `R` | Restart the complete run |
 | `B` | Respawn at the latest checkpoint |
 | `V` | Replay the current or best run |
@@ -69,11 +68,15 @@ cargo run --release -- --editor
 | `L` | Open the local leaderboard |
 | `H` | Show help |
 | `F8` | Toggle sound |
-| Left / Right arrows | Seek one second in replay overview or first-person playback |
+| Left / Right arrows | Seek one second in replay overview or chase-cam playback |
 | `F10` / `Esc` | Return to the main menu |
 | `Tab` | Open or close the map editor |
 
 ## Racing
+
+Steering is mouse-only. The A/Q and D/E ideal-rate turn keys are switched off by `KEYBOARD_TURNING` in `src/game.rs`.
+
+Holding `W` keeps your momentum on the blade as you steer. If you let go of `W`, turn while coasting and then push off again, you only keep the speed that was already heading the new way: a 60-degree swing keeps half, and 90 degrees or more keeps none. This is rules version 5, so earlier verified times and replays are not ranked against it.
 
 Hold `S` to lose 90% of your speed per second on ice and come to a stop without reversing. Braking takes priority over `W` and suppresses boost pads while held.
 
@@ -83,7 +86,7 @@ The minimap marks remaining gates in amber, cleared gates with mint rings, and f
 
 The finish panel compares your time with your previous local best in seconds: green `-0.11` means you improved, red `+0.11` means you were behind, and neutral `0.00` means a tie.
 
-After a campaign finish, click **Next Map** or press `Enter` to continue directly if this attempt earned bronze or better and the next course is unlocked. A slower finish can still unlock the next course in the menu. **View Replay** (`V`) compares your run with the fastest saved replay on this device, labeled **Local Record**, on the route map and as a ghost during first-person playback. If this run is the record, it appears once. **Retry** (`R`) restarts the current course.
+After a campaign finish, click **Next Map** or press `Enter` to continue directly if this attempt earned bronze or better and the next course is unlocked. A slower finish can still unlock the next course in the menu. **View Replay** (`V`) compares your run with the fastest saved replay on this device, labeled **Local Record**, on the route map and as a ghost during chase-cam playback. If this run is the record, it appears once. **Retry** (`R`) restarts the current course.
 
 ## Main menu
 
@@ -100,7 +103,7 @@ The ideal turn rate is 20% faster than the previous tuning at each skating speed
 
 Most edges are open. Cutting across snow costs speed but can save distance. The minimap marks boost pads in cyan, raised ramps and decks in purple, and jumps in coral. Hit the high lip of a jump at speed to launch. You can steer in the air, but carving gains resume only on landing. Cross gates under the arch, not above it. Replays and ghosts preserve height.
 
-Every replay stays in a pannable, zoomable top-down heatmap until first-person playback is requested. Drag to pan, use the wheel to zoom, and drag the timeline scrubber to move every run together. Click `FIRST-PERSON REPLAY` or press Space/Enter/F to start the recorded camera view from the scrubbed moment. Multiple selected runs draw together with numbered color outlines and a right-side color/time list, while the first-person comparison keeps non-primary runs visible as ghosts. The heatmap's left panel shows the course leaderboard: click a run to add or remove its line, up to eight. `L` hides or shows the panel. The curve is red where speed was lost and blends through amber to green where the skater created speed. `R` resets the heatmap view or returns from first-person to the heatmap; `Esc` returns to the main menu.
+Every replay stays in a pannable, zoomable top-down heatmap until chase-cam playback is requested. Drag to pan, use the wheel to zoom, and drag the timeline scrubber to move every run together. Click `CHASE CAM REPLAY` or press Space/Enter/F to start the recorded camera view from the scrubbed moment. Multiple selected runs draw together with numbered color outlines and a right-side color/time list, while the chase-cam comparison keeps non-primary runs visible as ghosts. The heatmap's left panel shows the course leaderboard: click a run to add or remove its line, up to eight. `L` hides or shows the panel. The curve is red where speed was lost and blends through amber to green where the skater created speed. `R` resets the heatmap view or returns from the chase cam to the heatmap; `Esc` returns to the main menu.
 
 ## Map editor
 

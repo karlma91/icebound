@@ -13,6 +13,9 @@ const SHARP_TURN_START: f32 = 2.8;
 const SHARP_TURN_RAMP: f32 = 0.3;
 const TURN_GAIN_WIDTH: f32 = 2.6;
 const PERFECT_TURN_HALF_WIDTH: f32 = 0.18;
+// Cosine of the largest gap (about 1 degree) between travel and blade that
+// still counts as the edge already being set.
+const EDGE_ALIGNED: f32 = 0.9998;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementInput {
@@ -154,6 +157,19 @@ pub(crate) fn simulate_motion(
     } else {
         (forward * input.forward).normalize_or_zero()
     };
+    if rules >= 5 && wish_direction.length_squared() > 0.0 {
+        // Setting the edge again after coasting only keeps the momentum that
+        // already runs along the blade. This tick's own steering is excluded,
+        // so holding W through a carve is unaffected.
+        let speed = player.speed();
+        if speed > 0.0 {
+            let (sin, cos) = libm::sincosf(player.yaw - input.yaw_delta);
+            let along = player.velocity.dot(vec2(cos, sin)) / speed;
+            if along < EDGE_ALIGNED {
+                player.velocity *= along.max(0.0);
+            }
+        }
+    }
     let previous_velocity_angle = libm::atan2f(player.velocity.y, player.velocity.x);
     let entry_speed = player.speed();
     if wish_direction.length_squared() > 0.0 {
@@ -762,6 +778,61 @@ mod tests {
         );
         assert!(player.speed() >= 30.0);
         assert_eq!(player.carve.sharp_exposure, 0.0);
+    }
+
+    #[test]
+    fn pushing_off_after_turning_while_coasting_only_keeps_aligned_speed() {
+        let map = open_map();
+        let push = MovementInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        for (turned, kept) in [(0.0_f32, 1.0_f32), (1.0, 1.0_f32.cos()), (2.0, 0.0)] {
+            let mut player = Player::spawn(&map);
+            player.position = SkateMap::tile_center(6, 5);
+            player.yaw = 0.0;
+            player.velocity = vec2(30.0, 0.0);
+            // Coast with W released while the view swings round.
+            for _ in 0..60 {
+                let yaw_delta = turned / 60.0;
+                player.yaw += yaw_delta;
+                simulate_player(
+                    &mut player,
+                    &map,
+                    MovementInput {
+                        forward: 0.0,
+                        yaw_delta,
+                    },
+                    1.0 / 120.0,
+                );
+            }
+            assert!((player.velocity - vec2(30.0, 0.0)).length() < 0.001);
+            simulate_player(&mut player, &map, push, 1.0 / 120.0);
+            let expected = (30.0 * kept).max(BASE_ACCELERATION / 120.0);
+            assert!(
+                (player.speed() - expected).abs() < 0.05,
+                "turned {turned}: {} vs {expected}",
+                player.speed()
+            );
+            let before = player.speed();
+            simulate_player(&mut player, &map, push, 1.0 / 120.0);
+            assert!(player.speed() >= before, "the loss happens once");
+        }
+    }
+
+    #[test]
+    fn older_rules_keep_their_recorded_redirect() {
+        let map = open_map();
+        let mut player = Player::spawn(&map);
+        player.position = SkateMap::tile_center(6, 5);
+        player.yaw = 1.5;
+        player.velocity = vec2(30.0, 0.0);
+        let push = MovementInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        simulate_motion(&mut player, &map, push, 1.0 / 120.0, 4);
+        assert!((player.speed() - 30.0).abs() < 0.001);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::{
     physics::{CarveRating, Player},
     records::{GhostSample, RecordBook, sample_ghost},
     render::{
-        FinishAction, FinishProgress, HudState, draw_centered_notice, draw_finish,
+        ChaseCamera, FinishAction, FinishProgress, HudState, draw_centered_notice, draw_finish,
         draw_menu_background, draw_overlay_panel, draw_play_hud, draw_replay_comparison_ghost,
         draw_replay_hud, draw_replay_overview, draw_toast, draw_world, finish_click, format_time,
         replay_first_person_button_hovered, replay_timeline_time_from_mouse,
@@ -27,6 +27,8 @@ use crate::{
 
 const LOOK_RADIANS_PER_PIXEL: f32 = 0.0012;
 const MAX_FRAME_TIME: f32 = 0.25;
+// Steering is mouse-only. Set to true to bring back A/Q and D/E ideal-rate turns.
+const KEYBOARD_TURNING: bool = false;
 
 /// Replay lines waiting for verified recordings from the server.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -95,6 +97,7 @@ pub struct Game {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pending_lines: Option<PendingLines>,
     mouse_capture: MouseCapture,
+    chase: ChaseCamera,
 }
 
 impl Game {
@@ -183,6 +186,7 @@ impl Game {
             world_replays: HashMap::new(),
             pending_lines: None,
             mouse_capture: MouseCapture::new(),
+            chase: ChaseCamera::default(),
         };
         match Settings::load() {
             Ok(settings) => {
@@ -272,6 +276,21 @@ impl Game {
                 }
             }
             AppMode::Replay => self.update_replay(delta),
+        }
+        match self.mode {
+            AppMode::Play => {
+                let player = &self.race.player;
+                self.chase
+                    .follow(player.position, player.yaw + self.pending_yaw, delta);
+            }
+            AppMode::Replay => {
+                if let Some(replay) = &self.replay {
+                    let sample = replay.sample();
+                    self.chase
+                        .follow(vec3(sample.x, sample.y, sample.z), sample.yaw, delta);
+                }
+            }
+            AppMode::Menu | AppMode::Editor => self.chase = ChaseCamera::default(),
         }
     }
 
@@ -684,7 +703,7 @@ impl Game {
             std::mem::take(&mut self.pending_yaw) / steps as f32,
             std::mem::take(&mut self.pending_pitch) / steps as f32,
         ];
-        let keys = race_keys(is_key_down);
+        let keys = race_keys(is_key_down, KEYBOARD_TURNING);
         for _ in 0..steps {
             let respawn = std::mem::take(&mut self.pending_respawn);
             let was_started = self.race.started();
@@ -1142,6 +1161,7 @@ impl Game {
         draw_world(
             &self.map,
             &view,
+            &self.chase,
             &self.race.gates,
             ghost.filter(|_| self.settings.ghost && !self.race.finished()),
             self.race.elapsed(),
@@ -1210,8 +1230,13 @@ impl Game {
         if self.show_help {
             let help = vec![
                 "W gets you to 50 km/h. Carve the ideal radius to build more speed.".to_owned(),
-                "A/Q: perfect left turn. D/E: perfect right turn. S: brake.".to_owned(),
-                "Mouse: look and set the carve. Higher speed needs a slower, wider turn."
+                if KEYBOARD_TURNING {
+                    "A/Q: perfect left turn. D/E: perfect right turn. S: brake."
+                } else {
+                    "S: brake. Turning while coasting, then pushing off again, costs speed."
+                }
+                .to_owned(),
+                "Mouse: steer the blade and set the carve. Higher speed needs a wider turn."
                     .to_owned(),
                 "Match the PERFECT CARVE target to gain speed during smooth steering.".to_owned(),
                 "Cross every amber gate in any order, then cross the finish line.".to_owned(),
@@ -1290,6 +1315,7 @@ impl Game {
         draw_world(
             &self.map,
             &player,
+            &self.chase,
             &self.race.gates,
             None,
             replay.elapsed(),
@@ -1335,12 +1361,12 @@ fn take_pending(len: i32, limit: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn race_keys(down: impl Fn(KeyCode) -> bool) -> [bool; 4] {
+fn race_keys(down: impl Fn(KeyCode) -> bool, keyboard_turning: bool) -> [bool; 4] {
     [
         down(KeyCode::W),
         down(KeyCode::S),
-        down(KeyCode::A) || down(KeyCode::Q),
-        down(KeyCode::D) || down(KeyCode::E),
+        keyboard_turning && (down(KeyCode::A) || down(KeyCode::Q)),
+        keyboard_turning && (down(KeyCode::D) || down(KeyCode::E)),
     ]
 }
 
@@ -1440,7 +1466,7 @@ pub fn print_help() {
     println!("  cargo run --release -- [--map maps/course.json] [--name SKATER] [--editor]");
     println!();
     println!("Controls:");
-    println!("  W skate, S brake, A/Q and D/E turn, mouse adds steering");
+    println!("  W skate, S brake, mouse steers");
     println!("  Cross every gate in any order, then cross the finish line.");
     println!("  F8             toggle sound");
     println!("  R / B          restart / checkpoint respawn");
@@ -1485,11 +1511,24 @@ mod tests {
     fn turn_aliases_do_not_stack() {
         use KeyCode::*;
         for (key, alias) in [(A, Q), (D, E)] {
-            let single = race_keys(|k| k == key);
-            assert_eq!(single, race_keys(|k| k == alias));
-            assert_eq!(single, race_keys(|k| k == key || k == alias));
+            let single = race_keys(|k| k == key, true);
+            assert_eq!(single, race_keys(|k| k == alias, true));
+            assert_eq!(single, race_keys(|k| k == key || k == alias, true));
         }
-        assert_eq!(race_keys(|k| k == W || k == A), [true, false, true, false]);
-        assert_eq!(race_keys(|k| k == S || k == D), [false, true, false, true]);
+        assert_eq!(
+            race_keys(|k| k == W || k == A, true),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            race_keys(|k| k == S || k == D, true),
+            [false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn steering_keys_are_ignored_when_keyboard_turning_is_off() {
+        use KeyCode::*;
+        assert_eq!(race_keys(|_| true, false), [true, true, false, false]);
+        assert_eq!(race_keys(|k| k == A || k == E, false), [false; 4]);
     }
 }

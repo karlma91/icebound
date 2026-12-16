@@ -3,7 +3,7 @@ name = "icebound"
 version = "0.1.0"
 edition = "2024"
 default-run = "icebound"
-description = "A low-overhead first-person ice-skating time trial with a grid map editor."
+description = "A low-overhead third-person ice-skating time trial with a grid map editor."
 
 [features]
 default = ["desktop"]
