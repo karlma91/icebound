@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Icebound | Time Trial</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin:0; overflow:hidden; background:#050d1a; color:#defaff; font:16px monospace }
+  canvas { display:block; width:100vw; height:100vh; outline:none; touch-action:none }
+  #loading, #notice { position:absolute; left:50%; transform:translateX(-50%); text-align:center; pointer-events:none }
+  #loading { top:44%; letter-spacing:.16em; line-height:2; border-top:3px solid #3cffcd; padding:12px }
+  #notice { top:8px; background:#0a192c; padding:10px; border-left:4px solid #ffd44d }
+  #notice:empty { display:none }
+</style>
+<canvas id="glcanvas" tabindex="0" aria-label="Icebound. Enter to skate, W to accelerate, A and D to turn."></canvas>
+<div id="loading" role="status">ICEBOUND<br>Loading the ice...</div>
+<div id="notice" role="alert"></div>
+<script src="gl.js"></script>
+<script src="icebound.js"></script>
+</html>

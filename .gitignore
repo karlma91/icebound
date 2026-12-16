@@ -1,0 +1,9 @@
+target/
+/maps/
+/records/
+/replays/
+/icebound-settings.json
+*.sqlite3*
+.env
+.env.*
+__pycache__/

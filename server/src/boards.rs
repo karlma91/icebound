@@ -1,0 +1,191 @@
+use crate::{Error, StatusCode};
+use icebound::{
+    map::DEFAULT_MAPS,
+    race::{HZ, RULES, Verified, campaign_layout},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+pub struct Boards {
+    db: Connection,
+    layouts: [String; DEFAULT_MAPS.len()],
+}
+
+impl Boards {
+    pub fn new(db: Connection) -> rusqlite::Result<Self> {
+        db.execute_batch(
+            "
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS guests (
+                guest TEXT PRIMARY KEY, name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guest TEXT NOT NULL REFERENCES guests(guest),
+                course TEXT NOT NULL, rules INTEGER NOT NULL, layout TEXT NOT NULL,
+                ticks INTEGER NOT NULL, replay BLOB NOT NULL,
+                UNIQUE(guest,course,rules,layout)
+            );
+            CREATE INDEX IF NOT EXISTS standings ON bests(course,rules,layout,ticks,id);
+        ",
+        )?;
+        Ok(Self {
+            db,
+            layouts: std::array::from_fn(campaign_layout),
+        })
+    }
+
+    pub fn name(&self, key: Option<&str>) -> Result<Option<String>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT name FROM guests WHERE guest=?", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn rename(&self, key: &str, name: &str) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO guests VALUES(?,?) ON CONFLICT(guest) DO UPDATE SET name=excluded.name",
+            [key, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn rank(&mut self, key: &str, run: Verified, data: &[u8]) -> Result<Value, Error> {
+        let tx = self.db.transaction()?;
+        // A new best gets a new id: an old replay link must not silently change runs.
+        let improved=tx.execute("INSERT OR REPLACE INTO bests(guest,course,rules,layout,ticks,replay)
+            SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(
+                SELECT 1 FROM bests WHERE guest=?1 AND course=?2 AND rules=?3 AND layout=?4 AND ticks<=?5
+            )",params![key,run.map_id,run.rules,run.layout,run.ticks,data])?==1;
+        // Rank against the entire course, not just the public top 100. A slower
+        // attempt would follow existing ties and replace (not race) our own best.
+        let (ticks, rank, players, placement): (u32, u64, u64, u64) = tx.query_row(
+            "SELECT mine.ticks,
+                    1 + COUNT(*) FILTER (WHERE (b.ticks,b.id) < (mine.ticks,mine.id)),
+                    COUNT(*),
+                    1 + COUNT(*) FILTER (WHERE b.id != mine.id AND b.ticks <= ?5)
+             FROM bests mine JOIN bests b USING(course,rules,layout)
+             WHERE mine.guest=?1 AND mine.course=?2 AND mine.rules=?3 AND mine.layout=?4
+             GROUP BY mine.id",
+            params![key, run.map_id, run.rules, run.layout, run.ticks],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        tx.commit()?;
+        Ok(json!({
+            "verified": true, "course": run.map_id, "hz": HZ, "ticks": run.ticks,
+            "best": ticks, "improved": improved, "rank": rank, "players": players,
+            "run_rank": if run.ticks == ticks { rank } else { placement },
+        }))
+    }
+
+    pub fn list(&self, course: &str, key: Option<&str>) -> Result<Value, Error> {
+        let i = DEFAULT_MAPS
+            .iter()
+            .position(|m| m.id == course)
+            .ok_or(Error(StatusCode::NOT_FOUND, "Unknown course"))?;
+        let mut query = self.db.prepare(
+            "SELECT b.id,g.name,b.ticks,b.guest IS ?4
+            FROM bests b JOIN guests g USING(guest)
+            WHERE course=?1 AND rules=?2 AND layout=?3 ORDER BY ticks,id LIMIT 100",
+        )?;
+        let rows = query
+            .query_map(params![course, RULES, self.layouts[i], key], |r| {
+                Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
+                "ticks":r.get::<_,u32>(2)?,"mine":r.get::<_,bool>(3)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"name":DEFAULT_MAPS[i].name,"course":course,"hz":HZ,"rows":rows}))
+    }
+
+    pub fn replay(&self, id: i64) -> Result<Vec<u8>, Error> {
+        self.db
+            .query_row(
+                "SELECT replay FROM bests WHERE id=? AND rules=?",
+                params![id, RULES],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error(
+                StatusCode::NOT_FOUND,
+                "Best changed. Refresh the leaderboard.",
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use icebound::{
+        map::SkateMap,
+        race::{Input, Race, verify},
+    };
+    fn finish(delay: usize) -> Vec<u8> {
+        let map = SkateMap::default_map(0);
+        let mut race = Race::new(&map);
+        for tick in 0..3000 {
+            race.tick(
+                &map,
+                Input::new(
+                    [true, false, false, false],
+                    [0., 0.],
+                    delay > 0 && delay == tick,
+                ),
+            );
+            if race.finished() {
+                return serde_json::to_vec(race.recording()).unwrap();
+            }
+        }
+        panic!("no finish");
+    }
+    #[test]
+    fn fastest_per_guest_stable_ties_and_public_playback() {
+        let mut db = Boards::new(Connection::open_in_memory().unwrap()).unwrap();
+        let fast = finish(0);
+        let slow = finish(100);
+        for key in ["a", "b"] {
+            db.rename(key, "Guest").unwrap();
+            db.rank(key, verify(&slow).unwrap(), &slow).unwrap();
+        }
+        let board = db.list("summit-01", Some("a")).unwrap();
+        assert_eq!(board["rows"][0]["mine"], true);
+        let old = board["rows"][1]["id"].as_i64().unwrap();
+        let win = db.rank("b", verify(&fast).unwrap(), &fast).unwrap();
+        assert_eq!(win["rank"], 1);
+        assert_eq!(win["players"], 2);
+        assert_eq!(win["run_rank"], 1);
+        assert!(db.replay(old).is_err());
+        let retry = db.rank("b", verify(&slow).unwrap(), &slow).unwrap();
+        assert_eq!(retry["improved"], false);
+        assert_eq!(retry["rank"], 1);
+        assert_eq!(retry["run_rank"], 2);
+        assert_eq!(retry["players"], 2);
+        db.rename("b", "Leader").unwrap();
+        let board = db.list("summit-01", Some("a")).unwrap();
+        assert_eq!(board["rows"].as_array().unwrap().len(), 2);
+        let top = &board["rows"][0];
+        assert_eq!(top["name"], "Leader");
+        assert_eq!(top["mine"], false);
+        assert_eq!(db.replay(top["id"].as_i64().unwrap()).unwrap(), fast);
+        assert_eq!(db.list("summit-02", None).unwrap()["rows"], json!([]));
+    }
+
+    #[test]
+    fn finish_rank_includes_guests_outside_top_100_and_preserves_ties() {
+        let mut db = Boards::new(Connection::open_in_memory().unwrap()).unwrap();
+        let data = finish(0);
+        for n in 1..=101 {
+            let key = n.to_string();
+            db.rename(&key, "Skater").unwrap();
+            let result = db.rank(&key, verify(&data).unwrap(), &data).unwrap();
+            assert_eq!(result["players"], n);
+            assert_eq!(result["rank"], n);
+            assert_eq!(result["run_rank"], n);
+        }
+        let repeat = db.rank("1", verify(&data).unwrap(), &data).unwrap();
+        assert_eq!(repeat["players"], 101);
+        assert_eq!(repeat["run_rank"], 1);
+        assert_eq!(repeat["improved"], false);
+    }
+}

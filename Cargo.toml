@@ -1,0 +1,35 @@
+[package]
+name = "icebound"
+version = "0.1.0"
+edition = "2024"
+default-run = "icebound"
+description = "A low-overhead first-person ice-skating time trial with a grid map editor."
+
+[features]
+default = ["desktop"]
+desktop = ["dep:macroquad", "dep:soloud", "dep:x11-dl"]
+
+[[bin]]
+name = "icebound"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+glam = "0.27"
+libm = "=0.2.16"
+macroquad = { version = "0.4.14", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+soloud = { version = "1.1.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = { version = "2.21", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
