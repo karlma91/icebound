@@ -145,7 +145,7 @@ target/release/icebound-verify replays/summit-01-latest.json
 target/release/icebound-verify < replays/summit-01-latest.json
 ```
 
-This build needs no window, audio or game files. Exit code 0 returns `{"verified":true,"result":{"rules":4,"map_id":"summit-01","ticks":1633,"hz":120,"seconds":13.608333587646484,"gates":1}}` for a straight W run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
+This build needs no window, audio or game files. Exit code 0 returns `{"verified":true,"result":{"rules":4,"map_id":"summit-01","ticks":3080,"hz":120,"seconds":25.66666603088379,"gates":1}}` for a straight W run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
 
 The JSON contains `rules`, `map_id`, a `layout` compatibility tag, pre-start `aim` and `inputs`. Each input is `[repeat_count, {"keys":[W,S,left,right],"look":[yaw,pitch],"respawn":false}]` with boolean keys. Angles are integer microradians; `aim` is relative to spawn, `look` is per tick after sensitivity but before assists. Pausing generates no ticks. Change the rules version whenever the physics or input format changes.
 

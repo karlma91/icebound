@@ -47,47 +47,47 @@ pub const DEFAULT_MAPS: [DefaultMapSpec; 25] = [
     course!(
         "01",
         "First Light",
-        "Catch the boost and glide straight through",
+        "Boost, hop the jump and glide over the causeway",
         12,
-        16,
-        24,
-        [(3, 8), (10, 8)]
+        17,
+        27,
+        [(2, 13), (16, 13)]
     ),
     course!(
         "02",
-        "Left Bank",
-        "Set up wide for a single left",
-        15,
-        21,
-        31,
-        [(3, 10), (8, 10), (8, 6)]
+        "Turning Point",
+        "Four corners, four carve angles, one clean line",
+        27,
+        39,
+        59,
+        [(4, 16), (13, 16), (13, 9), (8, 9), (8, 4), (12, 4)]
     ),
     course!(
         "03",
-        "Lazy River",
-        "Link two opposite edges",
-        17,
-        24,
-        36,
-        [(3, 7), (7, 7), (7, 10), (12, 10)]
+        "Glass River",
+        "Thread the glass rails and cross beneath the bridge",
+        31,
+        45,
+        68,
+        [(3, 10), (14, 10), (14, 16), (8, 16), (8, 4), (12, 4)]
     ),
     course!(
         "04",
-        "Return Ticket",
-        "Ride a broad U back to the start",
-        20,
-        29,
-        42,
-        [(3, 11), (9, 11), (9, 7), (4, 7)]
+        "Over and Over",
+        "Climb two overpasses and dive back through the grid",
+        40,
+        58,
+        88,
+        [(4, 6), (18, 6), (18, 16), (9, 16), (9, 2), (14, 2), (14, 11)]
     ),
     course!(
         "05",
-        "Stairway",
-        "Climb the zigzag without losing speed",
-        22,
-        32,
-        48,
-        [(3, 12), (8, 12), (8, 9), (12, 9), (12, 5)]
+        "Aurora Circuit",
+        "The grand tour: three bridges, a jump and every turn",
+        46,
+        67,
+        101,
+        [(3, 18), (21, 18), (21, 7), (9, 7), (9, 21), (17, 21), (17, 13), (5, 13)]
     ),
     course!(
         "06",
@@ -778,7 +778,14 @@ impl SkateMap {
                 }
             }
         }
-        let count = 1 + index.div_ceil(4);
+        if index < SHOWCASE_GATES.len() {
+            showcase(&mut map, &route, index);
+        }
+        let count = if index < SHOWCASE_GATES.len() {
+            SHOWCASE_GATES[index]
+        } else {
+            1 + index.div_ceil(4)
+        };
         for n in 0..count {
             let fraction = (n + 1) as f32 / (count + 1) as f32;
             let (x, z) =
@@ -1244,6 +1251,110 @@ fn place_route(map: &mut SkateMap, points: &[(usize, usize)]) -> Vec<(usize, usi
         }
     }
     route
+}
+
+/// Campaign courses 1-5 double as a feature tour: extra gates plus deliberate
+/// jumps, overpasses, boost pads and glass rails on top of the generated basics.
+const SHOWCASE_GATES: [usize; 5] = [1, 3, 3, 3, 4];
+
+fn showcase(map: &mut SkateMap, route: &[(usize, usize)], index: usize) {
+    let is_road = |map: &SkateMap, at: (usize, usize)| {
+        map.cell(at.0, at.1)
+            .is_some_and(|cell| cell.kind == TileKind::Road)
+    };
+    match index {
+        0 => {
+            // Runway: hop the jump, roll across the raised causeway, late boost.
+            let jump = route[4];
+            if is_road(map, jump) {
+                let rot = heading(route, 4);
+                map.set_rotated(jump.0, jump.1, TileKind::Jump, rot);
+            }
+            let (ramp, deck, exit) = (route[9], route[10], route[11]);
+            if is_road(map, ramp) && is_road(map, deck) && is_road(map, exit) {
+                let rot = heading(route, 10);
+                map.set_rotated(ramp.0, ramp.1, TileKind::Ramp, rot);
+                map.set(deck.0, deck.1, TileKind::Bridge);
+                map.set_rotated(exit.0, exit.1, TileKind::Ramp, (rot + 2) % 4);
+            }
+            let boost = route[13];
+            if is_road(map, boost) {
+                map.set(boost.0, boost.1, TileKind::Boost);
+            }
+        }
+        1 => {
+            glass_corridor(map, route, 1, 8);
+            let boost = route[28];
+            if is_road(map, boost) {
+                map.set(boost.0, boost.1, TileKind::Boost);
+            }
+        }
+        2 => {
+            glass_corridor(map, route, 1, 4);
+            glass_corridor(map, route, 36, 38);
+            let boost = route[14];
+            if is_road(map, boost) {
+                map.set(boost.0, boost.1, TileKind::Boost);
+            }
+        }
+        3 => {
+            glass_corridor(map, route, 57, 60);
+            let boost = route[28];
+            if is_road(map, boost) {
+                map.set(boost.0, boost.1, TileKind::Boost);
+            }
+        }
+        _ => {
+            // Aurora Circuit: a jump on the clean upper straight, two boosts and
+            // a glass finish chute that opens around the final bridge.
+            let jump = route[59];
+            if is_road(map, jump) {
+                let rot = heading(route, 59);
+                map.set_rotated(jump.0, jump.1, TileKind::Jump, rot);
+            }
+            for boost in [route[2], route[36]] {
+                if is_road(map, boost) {
+                    map.set(boost.0, boost.1, TileKind::Boost);
+                }
+            }
+            glass_corridor(map, route, 72, 82);
+        }
+    }
+}
+
+/// Glass rails on both sides of a straight run of the route.
+fn glass_corridor(map: &mut SkateMap, route: &[(usize, usize)], from: usize, to: usize) {
+    for index in from..=to {
+        let (x, z) = route[index];
+        let Some(cell) = map.cell(x, z).copied() else {
+            continue;
+        };
+        if cell.kind != TileKind::Road {
+            continue;
+        }
+        let (first, second) = if cell.rotation.is_multiple_of(2) {
+            (Edge::North, Edge::South)
+        } else {
+            (Edge::East, Edge::West)
+        };
+        map.set_wall(x, z, first, WallKind::Glass);
+        map.set_wall(x, z, second, WallKind::Glass);
+    }
+}
+
+/// Travel heading (tile rotation) at a route position.
+fn heading(route: &[(usize, usize)], index: usize) -> u8 {
+    let (from, to) = if index + 1 < route.len() {
+        (route[index], route[index + 1])
+    } else {
+        (route[index - 1], route[index])
+    };
+    match edge_toward(from, to) {
+        Edge::East => 0,
+        Edge::South => 1,
+        Edge::West => 2,
+        Edge::North => 3,
+    }
 }
 
 fn route_heading(start: (usize, usize), next: (usize, usize)) -> f32 {
