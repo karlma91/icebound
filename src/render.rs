@@ -633,12 +633,16 @@ fn draw_replay_path(samples: &[GhostSample], layout: &ReplayMapLayout, run_index
     }
 }
 
-fn comparison_color(index: usize) -> Color {
-    match index % 4 {
+pub fn comparison_color(index: usize) -> Color {
+    match index % 8 {
         0 => SKYBLUE,
         1 => PINK,
         2 => GOLD,
-        _ => LIME,
+        3 => LIME,
+        4 => ORANGE,
+        5 => VIOLET,
+        6 => WHITE,
+        _ => Color::from_rgba(64, 255, 203, 255),
     }
 }
 

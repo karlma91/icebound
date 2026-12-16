@@ -1,5 +1,6 @@
 use macroquad::prelude::{Vec2, vec2};
 
+use crate::leaderboard::ReplayPick;
 use crate::map::TILE_SIZE;
 use crate::records::{GhostSample, sample_ghost};
 
@@ -13,6 +14,8 @@ pub enum ReplayPhase {
 pub struct ReplayRun {
     pub label: String,
     pub samples: Vec<GhostSample>,
+    /// The leaderboard row this line came from, if any.
+    pub pick: Option<ReplayPick>,
 }
 
 impl ReplayRun {
@@ -20,7 +23,13 @@ impl ReplayRun {
         Self {
             label: label.into(),
             samples,
+            pick: None,
         }
+    }
+
+    pub fn with_pick(mut self, pick: ReplayPick) -> Self {
+        self.pick = Some(pick);
+        self
     }
 }
 
@@ -59,6 +68,7 @@ impl ReplayState {
         Self::new_comparison(runs)
     }
 
+    #[cfg(test)]
     pub fn new(samples: Vec<GhostSample>, label: impl Into<String>) -> Option<Self> {
         Self::new_comparison(vec![ReplayRun::new(label, samples)])
     }
@@ -68,12 +78,7 @@ impl ReplayState {
         if runs.is_empty() {
             return None;
         }
-        let duration = runs
-            .iter()
-            .filter_map(|run| run.samples.last())
-            .map(|sample| sample.time)
-            .filter(|time| time.is_finite() && *time > 0.0)
-            .fold(0.01_f32, f32::max);
+        let duration = duration_of(&runs);
         let all_samples = runs.iter().flat_map(|run| run.samples.iter());
         let min_x = all_samples
             .clone()
@@ -98,6 +103,26 @@ impl ReplayState {
             view_center: vec2((min_x + max_x) * 0.5, (min_z + max_z) * 0.5),
             view_tile: 28.0,
         })
+    }
+
+    /// Adds a line without moving the view or the scrubbed time.
+    pub fn add_run(&mut self, run: ReplayRun) {
+        if run.samples.is_empty() {
+            return;
+        }
+        self.runs.push(run);
+        self.duration = duration_of(&self.runs);
+    }
+
+    /// Removes a line; the last remaining line always stays.
+    pub fn remove_run(&mut self, index: usize) -> bool {
+        if self.runs.len() < 2 || index >= self.runs.len() {
+            return false;
+        }
+        self.runs.remove(index);
+        self.duration = duration_of(&self.runs);
+        self.playback_elapsed = self.playback_elapsed.min(self.duration);
+        true
     }
 
     pub fn update(&mut self, delta: f32) {
@@ -206,6 +231,14 @@ impl ReplayState {
         self.view_center = vec2((min_x + max_x) * 0.5, (min_z + max_z) * 0.5);
         self.view_tile = 28.0;
     }
+}
+
+fn duration_of(runs: &[ReplayRun]) -> f32 {
+    runs.iter()
+        .filter_map(|run| run.samples.last())
+        .map(|sample| sample.time)
+        .filter(|time| time.is_finite() && *time > 0.0)
+        .fold(0.01_f32, f32::max)
 }
 
 #[cfg(test)]
@@ -339,5 +372,25 @@ mod tests {
         assert_eq!(replay.runs().len(), 2);
         assert_eq!(replay.duration(), 2.0);
         assert_eq!(replay.comparison_samples().len(), 2);
+    }
+
+    #[test]
+    fn lines_can_be_added_and_removed_but_one_always_stays() {
+        let run = |end: f32| {
+            vec![
+                GhostSample::new(0.0, Vec3::ZERO, 0.0, 0.0, 0.0, 0.0),
+                GhostSample::new(end, Vec3::ONE, 0.0, 0.0, 1.0, 0.5),
+            ]
+        };
+        let mut replay = ReplayState::new(run(1.0), "one").unwrap();
+        replay.seek(0.8);
+        replay.add_run(ReplayRun::new("two", run(3.0)).with_pick(ReplayPick::World(7)));
+        assert_eq!(replay.duration(), 3.0);
+        assert_eq!(replay.runs()[1].pick, Some(ReplayPick::World(7)));
+        assert!((replay.elapsed() - 0.8).abs() < 0.001);
+        assert!(replay.remove_run(1));
+        assert_eq!(replay.duration(), 1.0);
+        assert!(!replay.remove_run(0));
+        assert_eq!(replay.runs().len(), 1);
     }
 }

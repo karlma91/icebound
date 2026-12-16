@@ -1,7 +1,7 @@
 use crate::{Error, StatusCode};
 use icebound::{
     map::{DEFAULT_MAPS, SkateMap},
-    race::{HZ, RULES, Verified, campaign_layout},
+    race::{HZ, RULES, Verified, campaign_layout, community_id, community_source, layout},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -77,13 +77,29 @@ impl Boards {
     }
 
     pub fn courses(&self, key: Option<&str>) -> Result<Value, Error> {
-        let mut stmt=self.db.prepare("SELECT c.id,c.title,g.name,c.ticks,c.guest IS ?1
+        let mut stmt=self.db.prepare("SELECT c.id,c.title,g.name,c.ticks,c.guest IS ?1,c.map
             FROM courses c JOIN guests g USING(guest) WHERE c.rules=?2 ORDER BY c.updated DESC,c.id DESC")?;
         let rows=stmt.query_map(params![key,RULES],|r|Ok(json!({
             "id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"creator":r.get::<_,String>(2)?,
-            "ticks":r.get::<_,u32>(3)?,"mine":r.get::<_,bool>(4)?
+            "ticks":r.get::<_,u32>(3)?,"mine":r.get::<_,bool>(4)?,
+            "map":serde_json::from_slice::<Value>(&r.get::<_,Vec<u8>>(5)?).unwrap_or(Value::Null),
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"courses":rows,"hz":HZ}))
+    }
+
+    /// The current published map behind a community leaderboard id.
+    pub fn community_map(&self, id: &str) -> Result<SkateMap, Error> {
+        let missing = Error(StatusCode::NOT_FOUND, "Unknown course");
+        let (course, _) = community_source(id).ok_or(missing)?;
+        let data = self.course(course)?;
+        let map: SkateMap = serde_json::from_slice(&data).map_err(crate::internal)?;
+        if community_id(&map) != id {
+            return Err(Error(
+                StatusCode::CONFLICT,
+                "This course was updated. Reopen it from Community.",
+            ));
+        }
+        Ok(map)
     }
 
     pub fn course(&self, id: &str) -> Result<Vec<u8>, Error> {
@@ -126,22 +142,26 @@ impl Boards {
     }
 
     pub fn list(&self, course: &str, key: Option<&str>) -> Result<Value, Error> {
-        let i = DEFAULT_MAPS
-            .iter()
-            .position(|m| m.id == course)
-            .ok_or(Error(StatusCode::NOT_FOUND, "Unknown course"))?;
+        let (name, layout) = match DEFAULT_MAPS.iter().position(|m| m.id == course) {
+            Some(i) => (DEFAULT_MAPS[i].name.to_owned(), self.layouts[i].clone()),
+            None => {
+                let map = self.community_map(course)?;
+                let tag = layout(&map);
+                (map.name, tag)
+            }
+        };
         let mut query = self.db.prepare(
             "SELECT b.id,g.name,b.ticks,b.guest IS ?4
             FROM bests b JOIN guests g USING(guest)
             WHERE course=?1 AND rules=?2 AND layout=?3 ORDER BY ticks,id LIMIT 100",
         )?;
         let rows = query
-            .query_map(params![course, RULES, self.layouts[i], key], |r| {
+            .query_map(params![course, RULES, layout, key], |r| {
                 Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
                 "ticks":r.get::<_,u32>(2)?,"mine":r.get::<_,bool>(3)?}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({"name":DEFAULT_MAPS[i].name,"course":course,"hz":HZ,"rows":rows}))
+        Ok(json!({"name":name,"course":course,"hz":HZ,"rows":rows}))
     }
 
     pub fn replay(&self, id: i64) -> Result<Vec<u8>, Error> {
@@ -252,6 +272,51 @@ mod tests {
         assert_eq!(top["mine"], false);
         assert_eq!(db.replay(top["id"].as_i64().unwrap()).unwrap(), fast);
         assert_eq!(db.list("summit-02", None).unwrap()["rows"], json!([]));
+    }
+
+    #[test]
+    fn community_runs_rank_on_the_published_layout_only() {
+        let mut db = Boards::new(Connection::open_in_memory().unwrap()).unwrap();
+        db.rename("a", "Maker").unwrap();
+        let mut map = SkateMap::default_map(0);
+        map.id = "custom-77".into();
+        let finish = |map: &SkateMap| {
+            let mut race = icebound::race::Race::new(map);
+            while !race.finished() {
+                race.tick(
+                    map,
+                    icebound::race::Input::new([true, false, false, false], [0., 0.], false),
+                );
+            }
+            race.recording().clone()
+        };
+        let proof = icebound::race::verify_custom(&map, finish(&map)).unwrap();
+        db.publish("a", &map, &proof).unwrap();
+        let listed = db.courses(None).unwrap();
+        assert_eq!(listed["courses"][0]["map"]["id"], "custom-77");
+
+        let mut played = map.clone();
+        played.id = community_id(&map);
+        let recording = finish(&played);
+        let run = icebound::race::verify_community(
+            &db.community_map(&played.id).unwrap(),
+            recording.clone(),
+        )
+        .unwrap();
+        let data = serde_json::to_vec(&recording).unwrap();
+        assert_eq!(db.rank("a", run, &data).unwrap()["rank"], 1);
+        let board = db.list(&played.id, Some("a")).unwrap();
+        assert_eq!(board["name"], map.name);
+        assert_eq!(board["rows"][0]["mine"], true);
+        // The campaign verifier must not accept community runs.
+        assert!(icebound::race::verify_campaign(recording).is_err());
+
+        map.cells[0].checkpoint ^= 1;
+        db.publish("a", &map, &proof).unwrap();
+        assert_eq!(
+            db.list(&played.id, None).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[test]

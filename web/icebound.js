@@ -46,6 +46,12 @@
         });
     }
 
+    function deliver(data) {
+        if (!data) return 0;
+        pending = data;
+        return data.length;
+    }
+
     function save(key, data) {
         if (key.startsWith("replays/")) {
             latest = {key, data};
@@ -158,13 +164,23 @@
             window.iceRanked.custom(map, saved && matches ? recording : null, finished);
         },
         ice_submit() { window.iceRanked?.submit(latest.data); },
-        ice_online(screen, course) {
+        ice_online(screen, p, n) {
             if (!window.iceRanked) return 0;
-            const result = window.iceRanked.update(screen, course);
+            const result = window.iceRanked.update(screen, n ? text(p, n) : null);
             if (typeof result === "number") return result;
-            pending = result;
-            return pending.length;
+            return deliver(result);
         },
+        // -1 tells the game there is no ranking server (static or file builds).
+        ice_board(p, n, refresh) {
+            if (!window.iceRanked) return -1;
+            return deliver(window.iceRanked.board(n ? text(p, n) : null, !!refresh));
+        },
+        ice_courses(refresh) {
+            if (!window.iceRanked) return -1;
+            return deliver(window.iceRanked.courses(!!refresh));
+        },
+        ice_replays() { return window.iceRanked ? deliver(window.iceRanked.replays()) : 0; },
+        ice_compare(p, n) { window.iceRanked?.compare(JSON.parse(text(p, n))); },
         ice_now: () => Date.now(),
         ice_read(p, n, list) {
             const key = text(p, n);

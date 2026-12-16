@@ -29,10 +29,6 @@
       #profile input { width:90% }
       #guestError { color:#ffc466 }
       #rankbar button { white-space:nowrap }
-      #catalog { max-height:55vh; overflow:auto }
-      #catalog article { display:flex; gap:8px; align-items:center; padding:10px; background:#0e2438; margin:4px 0 }
-      #catalog span { flex:1; overflow-wrap:anywhere }
-      #catalog small { display:block; color:#a8c4d7; margin-top:6px }
       #rankbar #publish { color:#40ffcb }
       @media(max-width:900px) { #rankbar { font-size:12px } #rankbar button { padding:7px } }
     </style>
@@ -40,16 +36,8 @@
       <button id="guest" title="Change guest name"></button>
       <span id="verdict" role="status"></span>
       <button id="scores">ONLINE RANKS</button>
-      <button id="browse">COMMUNITY</button>
       <button id="publish" hidden>PUBLISH COURSE</button>
     </div>
-    <dialog id="community" class="ranked">
-      <div class="mint">COMMUNITY / VERIFIED COURSES</div>
-      <h2>Choose a course</h2>
-      <div id="catalog"></div>
-      <p id="catalogStatus" role="status"></p>
-      <footer><button id="back" class="primary">BACK</button><button id="reloadCourses">REFRESH</button></footer>
-    </dialog>
     <dialog id="sharing" class="ranked">
       <div class="mint">COURSE EDITOR / LOCAL SAVE</div>
       <h2 id="courseName"></h2>
@@ -75,8 +63,9 @@
     </dialog>`);
     const $ = id => document.getElementById(id);
     const bar = $("rankbar"), profile = $("profile"), board = $("standings");
-    const community = $("community"), sharing = $("sharing");
-    let publication, openCourse;
+    const sharing = $("sharing");
+    const encode = value => new TextEncoder().encode(JSON.stringify(value));
+    let publication;
     let name, course, screen, watch, submission, retry, revision = 0;
     let starting = true;
     async function request(path, body) {
@@ -125,46 +114,62 @@
     $("scores").onclick = showBoard;
     $("refresh").onclick = showBoard;
 
-    community.onclose = () => { revision++; canvas.focus(); };
     sharing.onclose = () => canvas.focus();
-    $("back").onclick = () => community.close();
     $("cancelPublish").onclick = () => sharing.close();
-    $("browse").onclick = $("reloadCourses").onclick = browse;
-    async function browse() {
-        const current = ++revision;
-        if (!community.open) community.showModal();
-        const catalog = $("catalog"), status = $("catalogStatus");
-        catalog.replaceChildren();
-        status.textContent = "Loading courses...";
+
+    // Feeds polled by the game: each returns bytes once per change, otherwise null.
+    let world = null, worldDirty = false, worldToken = 0;
+    function publishWorld(state) { world = state; worldDirty = true; }
+    async function loadWorld(id) {
+        const token = ++worldToken;
+        publishWorld({course:id, loading:true, rows:world?.course === id ? world.rows : []});
+        try {
+            if (submission) await submission;
+            const data = await request("boards/" + encodeURIComponent(id));
+            if (token === worldToken) publishWorld({course:id, hz:data.hz, rows:data.rows});
+        } catch (error) {
+            if (token === worldToken) publishWorld({course:id, error:error.message, rows:[]});
+        }
+    }
+    function worldBoard(id, refresh) {
+        if (id && (refresh || world?.course !== id)) loadWorld(id);
+        if (!worldDirty) return null;
+        worldDirty = false;
+        return encode(world);
+    }
+
+    let listing = null, listingToken = 0;
+    async function loadCourses() {
+        const token = ++listingToken;
+        listing = encode({loading:true});
         try {
             const data = await request("courses");
-            if (revision !== current) return;
-            status.textContent = data.courses.length ? "Times are verified creator finishes." : "No courses yet. Save and finish one in My Maps.";
-            for (const entry of data.courses) {
-                const row = document.createElement("article");
-                const label = document.createElement("span"), detail = document.createElement("small");
-                label.textContent = entry.title;
-                detail.textContent = `${entry.creator}  /  ${format(entry.ticks,data.hz)}`;
-                label.append(detail);
-                row.append(label);
-                for (const edit of entry.mine && name ? [true,false] : [false]) {
-                    const button = document.createElement("button");
-                    button.textContent = edit ? "EDIT" : "PLAY";
-                    if (!edit) button.className = "primary";
-                    button.onclick = async () => {
-                        status.textContent = "Loading course...";
-                        try {
-                            const map = await request("courses/" + encodeURIComponent(entry.id));
-                            if (revision !== current) return;
-                            openCourse = new TextEncoder().encode(JSON.stringify({map,edit}));
-                            community.close();
-                        } catch (error) { status.textContent = error.message; }
-                    };
-                    row.append(button);
-                }
-                catalog.append(row);
-            }
-        } catch (error) { status.textContent = error.message; }
+            if (token === listingToken) listing = encode(data);
+        } catch (error) {
+            if (token === listingToken) listing = encode({error:error.message});
+        }
+    }
+    function courses(refresh) {
+        if (refresh) loadCourses();
+        const data = listing;
+        listing = null;
+        return data;
+    }
+
+    let fetched = null, fetchToken = 0;
+    async function compare(ids) {
+        const token = ++fetchToken;
+        try {
+            const runs = await Promise.all(ids.map(async id => ({id, recording:await request("replays/" + id)})));
+            if (token === fetchToken) fetched = encode({runs});
+        } catch (error) {
+            if (token === fetchToken) fetched = encode({error:error.message});
+        }
+    }
+    function replays() {
+        const data = fetched;
+        fetched = null;
+        return data;
     }
 
     function custom(map, recording, finished) {
@@ -210,10 +215,10 @@
         $("track").textContent = "Loading standings...";
         $("boardInfo").textContent = "";
         $("rows").replaceChildren();
-        $("closeBoard").textContent = screen === 2 || screen === 4 ? "LOCAL TIMES" : "BACK";
+        $("closeBoard").textContent = screen === 4 ? "LOCAL TIMES" : "BACK";
         try {
             if (submission) await submission;
-            const data = await request("boards/" + course);
+            const data = await request("boards/" + encodeURIComponent(course));
             if (revision !== current) return;
             $("track").textContent = data.name;
             $("boardInfo").textContent = data.rows.length
@@ -234,7 +239,7 @@
                     try {
                         const recording = await request("replays/" + entry.id);
                         if (revision !== current) return;
-                        watch = new TextEncoder().encode(JSON.stringify({recording,name:entry.name,ticks:entry.ticks}));
+                        watch = encode({id:entry.id, recording, name:entry.name, ticks:entry.ticks});
                         board.close();
                     } catch (error) {
                         if (revision === current) $("boardInfo").textContent = error.message;
@@ -273,35 +278,28 @@
     again.textContent = "RETRY UPLOAD";
     again.onclick = () => submit(retry);
     bar.append(again);
-    function update(next, index) {
+    function update(next, id) {
         if (starting) return -1;
-        const id = index < 0 ? null : `summit-${String(index+1).padStart(2,"0")}`;
         if (screen !== next || course !== id) {
             screen = next;
             course = id;
             bar.hidden = !screen || (!course && screen > 2 && screen !== 5);
             bar.classList.toggle("finish",screen===3 || screen===5);
-            $("browse").hidden = screen !== 1;
             $("publish").hidden = screen !== 5 || !publication || !name;
             $("guest").hidden = screen > 2;
-            $("scores").hidden = !course;
+            $("scores").hidden = !course || screen <= 2;
             $("verdict").hidden = screen !== 3 && screen !== 5;
             if (screen === 0) $("verdict").textContent = "";
-            if (course && name && (screen === 2 || screen === 4)) showBoard();
+            if (course && name && screen === 4) showBoard();
         }
         again.hidden = !retry || !name || !course;
-        if (board.open || profile.open || community.open || sharing.open) return -1;
-        if (openCourse) {
-            const data = openCourse;
-            openCourse = null;
-            return data;
-        }
+        if (board.open || profile.open || sharing.open) return -1;
         if (!watch) return 0;
         const data = watch;
         watch = null;
         return data;
     }
-    window.iceRanked = {update, submit, custom};
+    window.iceRanked = {update, submit, custom, board:worldBoard, courses, compare, replays};
     async function init() {
         identify(null);
         try { identify((await request("guest")).name); }

@@ -225,6 +225,10 @@ impl Race {
 }
 
 impl Recording {
+    pub fn map_id(&self) -> &str {
+        &self.map_id
+    }
+
     fn simulate(
         &self,
         map: &SkateMap,
@@ -343,6 +347,10 @@ pub fn verify(bytes: &[u8]) -> Result<Verified, &'static str> {
     }
     let recording: Recording =
         serde_json::from_slice(bytes).map_err(|_| "invalid recording JSON")?;
+    verify_campaign(recording)
+}
+
+pub fn verify_campaign(recording: Recording) -> Result<Verified, &'static str> {
     if recording.rules != RULES {
         return Err("unsupported replay rules");
     }
@@ -357,6 +365,24 @@ pub fn verify(bytes: &[u8]) -> Result<Verified, &'static str> {
 pub fn verify_custom(map: &SkateMap, recording: Recording) -> Result<Verified, &'static str> {
     map.validate_public()?;
     verify_on(map, recording)
+}
+
+/// Public id of a published course: one leaderboard per published layout.
+pub fn community_id(map: &SkateMap) -> String {
+    format!("community-{}-{}", map.id, layout(map))
+}
+
+/// Splits a community id into the published course id and its layout tag.
+pub fn community_source(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix("community-")?.rsplit_once('-')
+}
+
+/// Verifies a run on a published course, as played from the Community list.
+pub fn verify_community(map: &SkateMap, recording: Recording) -> Result<Verified, &'static str> {
+    map.validate_public()?;
+    let mut map = map.clone();
+    map.id = community_id(&map);
+    verify_on(&map, recording)
 }
 
 fn verify_on(map: &SkateMap, recording: Recording) -> Result<Verified, &'static str> {

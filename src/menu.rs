@@ -4,6 +4,7 @@ use macroquad::prelude::*;
 
 use crate::{
     award::{Medal, padlock},
+    leaderboard::{Leaderboard, MAX_LINES, MENU_STYLE, ReplayPick},
     map::{DEFAULT_MAPS, SkateMap},
     records::RecordBook,
     render::format_time,
@@ -15,19 +16,32 @@ use crate::{
 pub enum MapChoice {
     Default(usize),
     Saved(PathBuf),
+    /// A published course by its community id (one board per published layout).
+    Community(String),
+}
+
+/// The ranking-server course id for a choice, if it has world records.
+pub fn course_of(choice: &MapChoice) -> Option<String> {
+    match choice {
+        MapChoice::Default(index) => DEFAULT_MAPS.get(*index).map(|spec| spec.id.to_owned()),
+        MapChoice::Community(id) => Some(id.clone()),
+        MapChoice::Saved(_) => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
     Maps,
     SavedMaps,
+    Community,
     Leaderboard,
     Settings,
 }
 
-const TABS: [MenuTab; 4] = [
+const TABS: [MenuTab; 5] = [
     MenuTab::Maps,
     MenuTab::SavedMaps,
+    MenuTab::Community,
     MenuTab::Leaderboard,
     MenuTab::Settings,
 ];
@@ -40,7 +54,7 @@ pub enum MenuAction {
     Play(MapChoice),
     Edit(MapChoice),
     NewMap,
-    CompareReplays(Vec<usize>),
+    CompareReplays(Vec<ReplayPick>),
     Refresh,
 }
 
@@ -49,8 +63,28 @@ struct SavedMapEntry {
     choice: MapChoice,
     id: String,
     name: String,
+    detail: String,
     best_time: Option<f32>,
     preview: MapPreview,
+}
+
+/// A published course from the ranking server.
+#[derive(Clone, Debug)]
+struct CommunityEntry {
+    card: SavedMapEntry,
+    /// The map as published, with its editable `custom-` id.
+    source: SkateMap,
+    mine: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Deserialize)]
+struct CommunityCourse {
+    id: String,
+    creator: String,
+    ticks: u32,
+    mine: bool,
+    map: SkateMap,
 }
 
 #[derive(Clone, Debug)]
@@ -127,7 +161,13 @@ pub struct MainMenu {
     default_previews: Vec<MapPreview>,
     pub just_unlocked: Option<usize>,
     saved_maps: Vec<SavedMapEntry>,
-    selected_replays: Vec<usize>,
+    community: Vec<CommunityEntry>,
+    selected_community: usize,
+    community_status: Option<String>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    community_refresh: bool,
+    pub board: Leaderboard,
+    selected_replays: Vec<ReplayPick>,
     status: Option<String>,
 }
 
@@ -146,6 +186,11 @@ impl MainMenu {
             default_previews,
             just_unlocked: None,
             saved_maps: Vec::new(),
+            community: Vec::new(),
+            selected_community: 0,
+            community_status: None,
+            community_refresh: true,
+            board: Leaderboard::new(),
             selected_replays: Vec::new(),
             status: None,
         };
@@ -168,7 +213,7 @@ impl MainMenu {
     pub fn preview_allowed(&self) -> bool {
         match self.current_choice {
             MapChoice::Default(index) => !self.locked(index, self.medal_count()),
-            MapChoice::Saved(_) => true,
+            MapChoice::Saved(_) | MapChoice::Community(_) => true,
         }
     }
 
@@ -211,7 +256,7 @@ impl MainMenu {
         MenuAction::Play(self.current_choice.clone())
     }
 
-    pub fn update(&mut self, record_count: usize, settings: &mut Settings) -> MenuAction {
+    pub fn update(&mut self, records: &RecordBook, settings: &mut Settings) -> MenuAction {
         if self.tab == MenuTab::SavedMaps
             && (is_key_pressed(KeyCode::N)
                 || (is_mouse_button_pressed(MouseButton::Left)
@@ -227,6 +272,11 @@ impl MainMenu {
         if let Some(tab) = next_tab {
             self.status = None;
             self.tab = tab;
+            match tab {
+                MenuTab::Community => self.community_refresh = true,
+                MenuTab::Leaderboard => self.board.open(),
+                _ => {}
+            }
             if let Some(choice) = self.choice_for_tab() {
                 self.selected_replays.clear();
                 self.current_choice = choice.clone();
@@ -240,6 +290,8 @@ impl MainMenu {
         }
         if is_key_pressed(KeyCode::R) || is_key_pressed(KeyCode::F5) {
             self.refresh();
+            self.board.request_refresh();
+            self.community_refresh |= self.tab == MenuTab::Community;
             return MenuAction::Refresh;
         }
         if is_key_pressed(KeyCode::E) {
@@ -257,8 +309,7 @@ impl MainMenu {
                 {
                     self.selected_default = index;
                     self.current_choice = MapChoice::Default(index);
-                    self.selected_replays.clear();
-                    self.tab = MenuTab::Leaderboard;
+                    self.open_leaderboard();
                     return MenuAction::Preview(self.current_choice.clone());
                 }
                 if self.handle_default_navigation() {
@@ -274,14 +325,30 @@ impl MainMenu {
                 {
                     self.selected_saved = index;
                     self.current_choice = saved.choice.clone();
-                    self.selected_replays.clear();
-                    self.tab = MenuTab::Leaderboard;
+                    self.open_leaderboard();
                     return MenuAction::Preview(self.current_choice.clone());
                 }
-                if self.handle_saved_navigation()
+                if navigate_cards(&mut self.selected_saved, self.saved_maps.len())
                     && let Some(saved) = self.saved_maps.get(self.selected_saved)
                 {
                     self.current_choice = saved.choice.clone();
+                    self.selected_replays.clear();
+                    return MenuAction::Preview(self.current_choice.clone());
+                }
+            }
+            MenuTab::Community => {
+                if let Some(index) = clicked_saved_leaderboard(self.community.len())
+                    && let Some(entry) = self.community.get(index)
+                {
+                    self.selected_community = index;
+                    self.current_choice = entry.card.choice.clone();
+                    self.open_leaderboard();
+                    return MenuAction::Preview(self.current_choice.clone());
+                }
+                if navigate_cards(&mut self.selected_community, self.community.len())
+                    && let Some(entry) = self.community.get(self.selected_community)
+                {
+                    self.current_choice = entry.card.choice.clone();
                     self.selected_replays.clear();
                     return MenuAction::Preview(self.current_choice.clone());
                 }
@@ -290,8 +357,12 @@ impl MainMenu {
                 if !self.preview_allowed() {
                     return MenuAction::None;
                 }
-                if let Some(index) = clicked_leaderboard_row(record_count) {
-                    self.toggle_replay_selection(index);
+                let course = self.course_id();
+                if let Some(pick) =
+                    self.board
+                        .update(board_area(), MENU_STYLE, course.as_deref(), records)
+                {
+                    self.toggle_replay_selection(pick);
                 }
                 if compare_button_hovered()
                     && is_mouse_button_pressed(MouseButton::Left)
@@ -305,13 +376,127 @@ impl MainMenu {
         if play_button_hovered() && is_mouse_button_pressed(MouseButton::Left) {
             return self.play_action();
         }
-        if matches!(self.current_choice, MapChoice::Saved(_))
-            && edit_button_hovered()
-            && is_mouse_button_pressed(MouseButton::Left)
-        {
+        if self.editable() && edit_button_hovered() && is_mouse_button_pressed(MouseButton::Left) {
             return self.editor_action();
         }
         MenuAction::None
+    }
+
+    fn open_leaderboard(&mut self) {
+        self.selected_replays.clear();
+        self.tab = MenuTab::Leaderboard;
+        self.board.open();
+    }
+
+    /// World records for the menu's course; locked campaign courses have none yet.
+    pub fn course_id(&self) -> Option<String> {
+        course_of(&self.current_choice).filter(|_| self.preview_allowed())
+    }
+
+    fn editable(&self) -> bool {
+        match &self.current_choice {
+            MapChoice::Saved(_) => true,
+            MapChoice::Community(id) => self.community_entry(id).is_some_and(|entry| entry.mine),
+            MapChoice::Default(_) => false,
+        }
+    }
+
+    fn community_entry(&self, id: &str) -> Option<&CommunityEntry> {
+        self.community
+            .iter()
+            .find(|entry| entry.card.choice == MapChoice::Community(id.to_owned()))
+    }
+
+    /// The course as played from Community: its id names the published layout.
+    pub fn community_map(&self, id: &str) -> Option<SkateMap> {
+        let mut map = self.community_entry(id)?.source.clone();
+        map.id = id.to_owned();
+        Some(map)
+    }
+
+    /// The creator's editable copy of a published course.
+    pub fn community_source(&self, id: &str) -> Option<SkateMap> {
+        self.community_entry(id)
+            .filter(|entry| entry.mine)
+            .map(|entry| entry.source.clone())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_community_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.community_refresh)
+    }
+
+    /// Replaces the Community list with the server's `/api/courses` response.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_community(&mut self, data: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            #[serde(default)]
+            courses: Vec<serde_json::Value>,
+            #[serde(default)]
+            error: Option<String>,
+            #[serde(default)]
+            loading: bool,
+        }
+        let listing: Listing = match serde_json::from_slice(data) {
+            Ok(listing) => listing,
+            Err(_) => {
+                self.community_status = Some("Invalid course list from the server".to_owned());
+                return;
+            }
+        };
+        if let Some(error) = listing.error {
+            self.community_status = Some(format!("Community unavailable: {error}"));
+            return;
+        }
+        if listing.loading {
+            if self.community.is_empty() {
+                self.community_status = Some("Loading community courses...".to_owned());
+            }
+            return;
+        }
+        self.community = listing
+            .courses
+            .into_iter()
+            .filter_map(|course| serde_json::from_value::<CommunityCourse>(course).ok())
+            .filter(|course| course.map.id == course.id && course.map.validate_public().is_ok())
+            .map(|course| {
+                let id = icebound::race::community_id(&course.map);
+                let time = course.ticks as f32 / icebound::race::HZ as f32;
+                CommunityEntry {
+                    card: SavedMapEntry {
+                        best_time: load_best_time(&RecordBook::path_for(&id), &id),
+                        name: course.map.name.clone(),
+                        id: if course.mine {
+                            "YOUR COURSE".to_owned()
+                        } else {
+                            "PUBLISHED COURSE".to_owned()
+                        },
+                        detail: format!(
+                            "BY {}   /   CREATOR {}",
+                            course.creator.to_uppercase(),
+                            format_time(time)
+                        ),
+                        preview: MapPreview::from_map(&course.map),
+                        choice: MapChoice::Community(id),
+                    },
+                    source: course.map,
+                    mine: course.mine,
+                }
+            })
+            .collect();
+        self.community_status = None;
+        self.selected_community = self
+            .selected_community
+            .min(self.community.len().saturating_sub(1));
+        if let MapChoice::Community(id) = &self.current_choice
+            && let Some(index) = self
+                .community
+                .iter()
+                .position(|entry| entry.card.choice == MapChoice::Community(id.clone()))
+        {
+            self.selected_community = index;
+        }
     }
 
     pub fn draw(&self, current_map: &SkateMap, records: &RecordBook, settings: &Settings) {
@@ -343,6 +528,7 @@ impl MainMenu {
         match self.tab {
             MenuTab::Maps => self.draw_default_maps(),
             MenuTab::SavedMaps => self.draw_saved_maps(),
+            MenuTab::Community => self.draw_community(),
             MenuTab::Leaderboard if !self.preview_allowed() => {
                 draw_centered_text(
                     "LOCKED   /   Unlock this course to view records",
@@ -412,6 +598,21 @@ impl MainMenu {
                     self.current_choice = MapChoice::Default(self.selected_default);
                 }
             }
+            MapChoice::Community(id) => {
+                let choice = MapChoice::Community(id);
+                if let Some(index) = self
+                    .community
+                    .iter()
+                    .position(|entry| entry.card.choice == choice)
+                {
+                    self.tab = MenuTab::Community;
+                    self.selected_community = index;
+                    self.current_choice = choice;
+                } else {
+                    self.tab = MenuTab::Maps;
+                    self.current_choice = MapChoice::Default(self.selected_default);
+                }
+            }
             _ => {}
         }
     }
@@ -419,6 +620,14 @@ impl MainMenu {
     fn editor_action(&mut self) -> MenuAction {
         match &self.current_choice {
             MapChoice::Saved(_) => MenuAction::Edit(self.current_choice.clone()),
+            MapChoice::Community(_) if self.editable() => {
+                MenuAction::Edit(self.current_choice.clone())
+            }
+            MapChoice::Community(_) => {
+                self.status =
+                    Some("Community courses are read-only. Only the creator can edit.".to_owned());
+                MenuAction::None
+            }
             MapChoice::Default(_) if self.tab == MenuTab::SavedMaps => MenuAction::NewMap,
             MapChoice::Default(_) => {
                 self.status = Some(
@@ -448,6 +657,11 @@ impl MainMenu {
             }
             Err(error) => self.status = Some(format!("Saved maps unavailable: {error}")),
         }
+        for entry in &mut self.community {
+            if let MapChoice::Community(id) = &entry.card.choice {
+                entry.card.best_time = load_best_time(&RecordBook::path_for(id), id);
+            }
+        }
         self.selected_saved = self
             .selected_saved
             .min(self.saved_maps.len().saturating_sub(1));
@@ -464,6 +678,11 @@ impl MainMenu {
                     self.current_choice = saved.choice.clone();
                 }
             }
+            MenuTab::Community => {
+                if let Some(entry) = self.community.get(self.selected_community) {
+                    self.current_choice = entry.card.choice.clone();
+                }
+            }
             MenuTab::Leaderboard | MenuTab::Settings => {}
         }
     }
@@ -475,22 +694,26 @@ impl MainMenu {
                 .saved_maps
                 .get(self.selected_saved)
                 .map(|saved| saved.choice.clone()),
+            MenuTab::Community => self
+                .community
+                .get(self.selected_community)
+                .map(|entry| entry.card.choice.clone()),
             MenuTab::Leaderboard => Some(self.current_choice.clone()),
             MenuTab::Settings => None,
         }
     }
 
-    fn toggle_replay_selection(&mut self, index: usize) {
+    fn toggle_replay_selection(&mut self, pick: ReplayPick) {
         if let Some(position) = self
             .selected_replays
             .iter()
-            .position(|selected| *selected == index)
+            .position(|selected| *selected == pick)
         {
             self.selected_replays.remove(position);
-        } else if self.selected_replays.len() < 4 {
-            self.selected_replays.push(index);
+        } else if self.selected_replays.len() < MAX_LINES {
+            self.selected_replays.push(pick);
         } else {
-            self.status = Some("Select up to four replays for comparison".to_owned());
+            self.status = Some(format!("Select up to {MAX_LINES} replays for comparison"));
         }
     }
 
@@ -515,23 +738,6 @@ impl MainMenu {
         old != self.selected_default
     }
 
-    fn handle_saved_navigation(&mut self) -> bool {
-        if self.saved_maps.is_empty() {
-            return false;
-        }
-        let old = self.selected_saved;
-        if let Some(index) = clicked_saved_card(self.saved_maps.len()) {
-            self.selected_saved = index;
-        }
-        if is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::Up) {
-            self.selected_saved = self.selected_saved.saturating_sub(1);
-        }
-        if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::Down) {
-            self.selected_saved = (self.selected_saved + 1).min(self.saved_maps.len() - 1);
-        }
-        old != self.selected_saved
-    }
-
     fn draw_tabs(&self) {
         for (index, tab) in TABS.into_iter().enumerate() {
             let rect = tab_rect(index);
@@ -541,6 +747,7 @@ impl MainMenu {
                 match tab {
                     MenuTab::Maps => "CAMPAIGN",
                     MenuTab::SavedMaps => "MY MAPS",
+                    MenuTab::Community => "COMMUNITY",
                     MenuTab::Leaderboard => "LEADERBOARD",
                     MenuTab::Settings => "SETTINGS",
                 },
@@ -757,141 +964,42 @@ impl MainMenu {
 
     fn draw_saved_maps(&self) {
         draw_menu_button(new_map_rect(), "N   /   NEW MAP", false, SKYBLUE);
-        draw_text(
+        draw_cards(
             "CREATED AND SAVED COURSES",
-            42.0,
-            174.0,
-            20.0,
-            Color::from_rgba(208, 232, 240, 255),
+            self.saved_maps.iter(),
+            self.selected_saved,
+            "No maps in maps/ yet. Press E to open the editor, then F5 to save.",
         );
-        if self.saved_maps.is_empty() {
-            draw_centered_text(
-                "No maps in maps/ yet. Press E to open the editor, then F5 to save.",
-                screen_width() * 0.5,
-                screen_height() * 0.42,
-                22.0,
-                Color::from_rgba(190, 216, 226, 255),
-            );
-            return;
-        }
-        for (index, saved) in self.saved_maps.iter().enumerate() {
-            let rect = saved_card_rect(index);
-            draw_card_background(rect, self.selected_saved == index);
-            draw_map_preview(
-                &saved.preview,
-                (
-                    rect.0 + rect.2 * 0.51,
-                    rect.1 + 8.0,
-                    rect.2 * 0.24,
-                    rect.3 - 16.0,
-                ),
-            );
-            draw_fitted(
-                &saved.name.to_uppercase(),
-                rect.0 + 18.0,
-                rect.1 + 26.0,
-                rect.2 * 0.5 - 18.,
-                22.0,
-                WHITE,
-            );
-            draw_text(
-                &saved.id,
-                rect.0 + 18.0,
-                rect.1 + 68.0,
-                13.0,
-                Color::from_rgba(153, 187, 201, 255),
-            );
-            draw_fitted(
-                &match &saved.choice {
-                    MapChoice::Saved(path) => path.display().to_string(),
-                    MapChoice::Default(_) => String::new(),
-                },
-                rect.0 + 18.0,
-                rect.1 + rect.3 - 38.0,
-                rect.2 * 0.5 - 18.,
-                13.0,
-                Color::from_rgba(123, 157, 172, 255),
-            );
-            draw_text(
-                saved
-                    .best_time
-                    .map(format_time)
-                    .unwrap_or_else(|| "NO TIME".to_owned()),
-                rect.0 + rect.2 - 82.0,
-                rect.1 + 32.0,
-                16.0,
-                SKYBLUE,
-            );
-            draw_leaderboard_button(saved_leaderboard_button_rect(index));
-        }
+    }
+
+    fn draw_community(&self) {
+        let empty = if !self.board.online() {
+            "Community courses need the ranking server."
+        } else if let Some(status) = &self.community_status {
+            status
+        } else {
+            "No courses yet. Publish one from My Maps after finishing it."
+        };
+        draw_cards(
+            "PUBLISHED ON THIS SERVER   /   R: REFRESH",
+            self.community.iter().map(|entry| &entry.card),
+            self.selected_community,
+            empty,
+        );
     }
 
     fn draw_leaderboard(&self, map: &SkateMap, records: &RecordBook) {
+        let course = self.course_id();
         draw_text(
-            format!("{}  /  LOCAL LEADERBOARD", map.name.to_uppercase()),
+            format!("{}  /  LEADERBOARD", map.name.to_uppercase()),
             42.0,
             174.0,
             22.0,
             Color::from_rgba(208, 232, 240, 255),
         );
-        let panel = (42.0, 200.0, screen_width() - 84.0, 460.0);
-        draw_rectangle(
-            panel.0,
-            panel.1,
-            panel.2,
-            panel.3,
-            Color::new(0.02, 0.07, 0.10, 0.88),
-        );
-        draw_rectangle_lines(
-            panel.0,
-            panel.1,
-            panel.2,
-            panel.3,
-            2.0,
-            Color::from_rgba(82, 155, 178, 255),
-        );
-        if records.entries.is_empty() {
-            draw_centered_text(
-                "No local runs yet. Complete this course to create a leaderboard.",
-                screen_width() * 0.5,
-                panel.1 + 150.0,
-                22.0,
-                Color::from_rgba(184, 214, 224, 255),
-            );
-            return;
-        }
-        for (index, entry) in records.entries.iter().enumerate() {
-            let y = panel.1 + 58.0 + index as f32 * 48.0;
-            let selected = self.selected_replays.contains(&index);
-            if selected {
-                draw_rectangle(
-                    panel.0 + 14.0,
-                    y - 27.0,
-                    panel.2 - 28.0,
-                    38.0,
-                    Color::new(0.08, 0.24, 0.31, 0.82),
-                );
-            }
-            draw_text(
-                if selected { "[x]" } else { "[ ]" },
-                panel.0 + 24.0,
-                y,
-                18.0,
-                if selected { LIME } else { LIGHTGRAY },
-            );
-            draw_text(
-                format!(
-                    "{:>2}.  {:<20}  {}",
-                    index + 1,
-                    entry.player,
-                    format_time(entry.time)
-                ),
-                panel.0 + 70.0,
-                y,
-                21.0,
-                if index == 0 { GOLD } else { WHITE },
-            );
-        }
+        let shown: Vec<_> = self.selected_replays.iter().copied().map(Some).collect();
+        self.board
+            .draw(board_area(), MENU_STYLE, course.as_deref(), records, &shown);
         draw_menu_button(
             compare_button_rect(),
             &format!("COMPARE {} REPLAYS", self.selected_replays.len()),
@@ -914,15 +1022,28 @@ impl MainMenu {
             true,
             LIME,
         );
-        let label = match (&self.current_choice, self.tab) {
-            (MapChoice::Saved(_), _) => "OPEN EDITOR",
-            (MapChoice::Default(_), MenuTab::SavedMaps) => "NEW MAP",
-            _ => "DEFAULT READ ONLY",
-        };
-        if matches!(self.current_choice, MapChoice::Saved(_)) {
-            draw_menu_button(edit_button_rect(), label, false, SKYBLUE);
+        if self.editable() {
+            draw_menu_button(edit_button_rect(), "OPEN EDITOR", false, SKYBLUE);
         }
     }
+}
+
+/// Card selection shared by My Maps and Community. Returns true when it moved.
+fn navigate_cards(selected: &mut usize, count: usize) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let old = *selected;
+    if let Some(index) = clicked_saved_card(count) {
+        *selected = index;
+    }
+    if is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::Up) {
+        *selected = selected.saturating_sub(1);
+    }
+    if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::Down) {
+        *selected = (*selected + 1).min(count - 1);
+    }
+    old != *selected
 }
 
 fn discover_saved_maps() -> Result<(Vec<SavedMapEntry>, Vec<String>), Box<dyn Error>> {
@@ -935,6 +1056,7 @@ fn discover_saved_maps() -> Result<(Vec<SavedMapEntry>, Vec<String>), Box<dyn Er
         }
         match SkateMap::load(&path) {
             Ok(map) => maps.push(SavedMapEntry {
+                detail: path.display().to_string(),
                 id: map.id.clone(),
                 name: map.name.clone(),
                 best_time: load_best_time(&RecordBook::path_for(&map.id), &map.id),
@@ -992,13 +1114,6 @@ fn clicked_saved_leaderboard(count: usize) -> Option<usize> {
     (0..count).find(|index| point_in_rect(mouse_position(), saved_leaderboard_button_rect(*index)))
 }
 
-fn clicked_leaderboard_row(count: usize) -> Option<usize> {
-    if !is_mouse_button_pressed(MouseButton::Left) {
-        return None;
-    }
-    (0..count).find(|index| point_in_rect(mouse_position(), leaderboard_row_rect(*index)))
-}
-
 fn play_button_hovered() -> bool {
     point_in_rect(mouse_position(), play_button_rect())
 }
@@ -1012,7 +1127,7 @@ fn compare_button_hovered() -> bool {
 }
 
 fn tab_rect(index: usize) -> (f32, f32, f32, f32) {
-    let step = ((screen_width() - 240.) / 4.).clamp(112., 190.);
+    let step = ((screen_width() - 250.) / 5.).clamp(104., 190.);
     (38.0 + index as f32 * step, 104.0, step - 12., 42.0)
 }
 
@@ -1057,12 +1172,12 @@ fn saved_leaderboard_button_rect(index: usize) -> (f32, f32, f32, f32) {
     (card.0 + card.2 - 105.0, card.1 + card.3 - 31.0, 88.0, 22.0)
 }
 
-fn leaderboard_row_rect(index: usize) -> (f32, f32, f32, f32) {
-    (
-        56.0,
-        231.0 + index as f32 * 48.0,
-        screen_width() - 112.0,
-        38.0,
+fn board_area() -> Rect {
+    Rect::new(
+        42.,
+        200.,
+        screen_width() - 84.,
+        (screen_height() - 320.).clamp(140., 460.),
     )
 }
 
@@ -1076,6 +1191,79 @@ fn play_button_rect() -> (f32, f32, f32, f32) {
 
 fn edit_button_rect() -> (f32, f32, f32, f32) {
     (screen_width() - 525.0, screen_height() - 100.0, 174.0, 50.0)
+}
+
+fn draw_cards<'a>(
+    title: &str,
+    entries: impl Iterator<Item = &'a SavedMapEntry>,
+    selected: usize,
+    empty: &str,
+) {
+    draw_text(
+        title,
+        42.0,
+        174.0,
+        20.0,
+        Color::from_rgba(208, 232, 240, 255),
+    );
+    let mut any = false;
+    for (index, saved) in entries.enumerate() {
+        any = true;
+        let rect = saved_card_rect(index);
+        draw_card_background(rect, selected == index);
+        draw_map_preview(
+            &saved.preview,
+            (
+                rect.0 + rect.2 * 0.51,
+                rect.1 + 8.0,
+                rect.2 * 0.24,
+                rect.3 - 16.0,
+            ),
+        );
+        draw_fitted(
+            &saved.name.to_uppercase(),
+            rect.0 + 18.0,
+            rect.1 + 26.0,
+            rect.2 * 0.5 - 18.,
+            22.0,
+            WHITE,
+        );
+        draw_text(
+            &saved.id,
+            rect.0 + 18.0,
+            rect.1 + 68.0,
+            13.0,
+            Color::from_rgba(153, 187, 201, 255),
+        );
+        draw_fitted(
+            &saved.detail,
+            rect.0 + 18.0,
+            rect.1 + rect.3 - 38.0,
+            rect.2 * 0.5 - 18.,
+            13.0,
+            Color::from_rgba(123, 157, 172, 255),
+        );
+        draw_text(
+            saved
+                .best_time
+                .map(format_time)
+                .unwrap_or_else(|| "NO TIME".to_owned()),
+            rect.0 + rect.2 - 82.0,
+            rect.1 + 32.0,
+            16.0,
+            SKYBLUE,
+        );
+        draw_leaderboard_button(saved_leaderboard_button_rect(index));
+    }
+    if !any {
+        draw_centered_text(
+            empty,
+            screen_width() * 0.5,
+            screen_height() * 0.42,
+            22.0,
+            Color::from_rgba(190, 216, 226, 255),
+        );
+    }
 }
 
 fn draw_card_background(rect: (f32, f32, f32, f32), selected: bool) {
@@ -1202,7 +1390,12 @@ fn draw_map_preview(preview: &MapPreview, rect: (f32, f32, f32, f32)) {
     );
 }
 
-fn draw_menu_button(rect: (f32, f32, f32, f32), label: &str, selected: bool, color: Color) {
+pub(crate) fn draw_menu_button(
+    rect: (f32, f32, f32, f32),
+    label: &str,
+    selected: bool,
+    color: Color,
+) {
     let hovered = point_in_rect(mouse_position(), rect);
     draw_rectangle(
         rect.0 + 3.0,
@@ -1243,19 +1436,19 @@ fn draw_menu_button(rect: (f32, f32, f32, f32), label: &str, selected: bool, col
     );
 }
 
-fn point_in_rect(point: (f32, f32), rect: (f32, f32, f32, f32)) -> bool {
+pub(crate) fn point_in_rect(point: (f32, f32), rect: (f32, f32, f32, f32)) -> bool {
     point.0 >= rect.0
         && point.0 <= rect.0 + rect.2
         && point.1 >= rect.1
         && point.1 <= rect.1 + rect.3
 }
 
-fn draw_centered_text(text: &str, x: f32, y: f32, size: f32, color: Color) {
+pub(crate) fn draw_centered_text(text: &str, x: f32, y: f32, size: f32, color: Color) {
     let width = measure_text(text, None, size as u16, 1.0).width;
     draw_text(text, x - width * 0.5, y, size, color);
 }
 
-fn draw_fitted(text: &str, x: f32, y: f32, width: f32, size: f32, color: Color) {
+pub(crate) fn draw_fitted(text: &str, x: f32, y: f32, width: f32, size: f32, color: Color) {
     let measured = measure_text(text, None, size as u16, 1.).width;
     if width > 0. {
         draw_text(

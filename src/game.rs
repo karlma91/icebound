@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use icebound::race::{FIXED_DT, Input, Race};
 use macroquad::prelude::*;
@@ -6,8 +6,9 @@ use macroquad::prelude::*;
 use crate::{
     editor::{EditorAction, EditorState},
     gates::{Crossing, Gates},
+    leaderboard::{MAX_LINES, REPLAY_STYLE, ReplayPick},
     map::{SkateMap, TileKind},
-    menu::{MainMenu, MapChoice, MenuAction},
+    menu::{MainMenu, MapChoice, MenuAction, course_of},
     mouse_capture::MouseCapture,
     physics::{CarveRating, Player},
     records::{GhostSample, RecordBook, sample_ghost},
@@ -24,6 +25,13 @@ use crate::{
 
 const LOOK_RADIANS_PER_PIXEL: f32 = 0.0012;
 const MAX_FRAME_TIME: f32 = 0.25;
+
+/// Replay lines waiting for verified recordings from the server.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum PendingLines {
+    New(Vec<ReplayPick>),
+    Add(ReplayPick),
+}
 
 enum AppMode {
     Menu,
@@ -80,6 +88,10 @@ pub struct Game {
     impact_cooldown: f32,
     replay: Option<ReplayState>,
     replay_drag: Option<Vec2>,
+    replay_board: bool,
+    world_replays: HashMap<i64, icebound::race::Recording>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pending_lines: Option<PendingLines>,
     mouse_capture: MouseCapture,
 }
 
@@ -165,6 +177,9 @@ impl Game {
             impact_cooldown: 0.0,
             replay: None,
             replay_drag: None,
+            replay_board: true,
+            world_replays: HashMap::new(),
+            pending_lines: None,
             mouse_capture: MouseCapture::new(),
         };
         match Settings::load() {
@@ -266,23 +281,22 @@ impl Game {
     fn online_update(&mut self) -> bool {
         #[derive(serde::Deserialize)]
         struct Watch {
+            #[serde(default)]
+            id: Option<i64>,
             ticks: u32,
             name: String,
             recording: icebound::race::Recording,
         }
         #[link(wasm_import_module = "env")]
         unsafe extern "C" {
-            fn ice_online(screen: i32, course: i32) -> i32;
-            fn ice_copy(dest: *mut u8, len: usize);
+            fn ice_online(screen: i32, course: *const u8, len: usize) -> i32;
         }
-        let course = match self.current_choice {
-            MapChoice::Default(i)
-                if !matches!(self.mode, AppMode::Menu) || self.menu.preview_allowed() =>
-            {
-                i as i32
-            }
-            _ => -1,
-        };
+        self.poll_online();
+        let course = match self.mode {
+            AppMode::Menu => self.menu.course_id(),
+            _ => course_of(&self.current_choice),
+        }
+        .unwrap_or_default();
         let screen = match self.mode {
             AppMode::Menu if self.menu.viewing_board() => 2,
             AppMode::Menu => 1,
@@ -297,41 +311,14 @@ impl Game {
             AppMode::Play if self.race.finished() && !self.show_help => 3,
             _ => 0,
         };
-        let len = unsafe { ice_online(screen, course) };
-        if len <= 0 {
-            return len < 0;
-        }
-        if screen == 0 || len as usize > icebound::race::MAX_BYTES + 1024 {
-            self.set_status("Cannot open this online replay");
-            return true;
-        }
-        let mut bytes = vec![0; len as usize];
-        unsafe { ice_copy(bytes.as_mut_ptr(), bytes.len()) }
-        if screen == 1 {
-            #[derive(serde::Deserialize)]
-            struct OpenCourse {
-                map: SkateMap,
-                edit: bool,
+        let len = unsafe { ice_online(screen, course.as_ptr(), course.len()) };
+        let Some(bytes) = take_pending(len, icebound::race::MAX_BYTES + 1024) else {
+            if len > 0 {
+                self.set_status("Cannot open this online replay");
             }
-            let Ok(OpenCourse { mut map, edit }) = serde_json::from_slice(&bytes) else {
-                self.set_status("Invalid course response");
-                return true;
-            };
-            if let Err(reason) = map.validate_public() {
-                self.set_status(reason);
-                return true;
-            }
-            if !edit {
-                map.id = format!("community-{}-{}", map.id, icebound::race::layout(&map));
-            }
-            let path = PathBuf::from(format!("maps/{}.json", map.id));
-            self.install_map(map, path.clone(), MapChoice::Saved(path));
-            self.menu.just_unlocked = None;
-            self.mode = if edit { AppMode::Editor } else { AppMode::Play };
-            self.capture_cursor(!edit);
-            return true;
-        }
-        if course < 0 {
+            return len != 0;
+        };
+        if course.is_empty() || screen == 0 {
             return true;
         }
         let result = serde_json::from_slice::<Watch>(&bytes)
@@ -339,12 +326,20 @@ impl Game {
             .and_then(|watch| {
                 let time = watch.ticks as f32 / icebound::race::HZ as f32;
                 let samples = watch.recording.playback(&self.map, time)?;
-                let mut runs = vec![ReplayRun::new(
+                let mut run = ReplayRun::new(
                     format!("VERIFIED  |  {}  |  {}", watch.name, format_time(time)),
                     samples,
-                )];
+                );
+                if let Some(id) = watch.id {
+                    run = run.with_pick(ReplayPick::World(id));
+                    self.world_replays.insert(id, watch.recording);
+                }
+                let mut runs = vec![run];
                 if !self.ghost_samples.is_empty() && runs[0].samples != self.ghost_samples {
-                    runs.push(ReplayRun::new("LOCAL RECORD", self.ghost_samples.clone()));
+                    runs.push(
+                        ReplayRun::new("LOCAL RECORD", self.ghost_samples.clone())
+                            .with_pick(ReplayPick::Local(0)),
+                    );
                 }
                 ReplayState::new_comparison(runs).ok_or("No replay data")
             });
@@ -357,11 +352,81 @@ impl Game {
         true
     }
 
+    /// Exchanges world standings, community courses and fetched replays with the page.
+    #[cfg(target_arch = "wasm32")]
+    fn poll_online(&mut self) {
+        #[link(wasm_import_module = "env")]
+        unsafe extern "C" {
+            fn ice_board(course: *const u8, len: usize, refresh: bool) -> i32;
+            fn ice_courses(refresh: bool) -> i32;
+            fn ice_replays() -> i32;
+        }
+        let course = match self.mode {
+            AppMode::Menu if self.menu.viewing_board() => self.menu.course_id(),
+            AppMode::Replay => course_of(&self.current_choice),
+            _ => None,
+        };
+        let refresh = self.menu.board.take_refresh() && course.is_some();
+        let id = course.unwrap_or_default();
+        let len = unsafe { ice_board(id.as_ptr(), id.len(), refresh) };
+        self.menu.board.set_online(len >= 0);
+        if let Some(bytes) = take_pending(len, 1 << 20)
+            && let Ok(board) = serde_json::from_slice(&bytes)
+        {
+            self.menu.board.set_world(board);
+        }
+        let refresh = self.menu.take_community_refresh();
+        let len = unsafe { ice_courses(refresh) };
+        if let Some(bytes) = take_pending(len, 64 << 20) {
+            self.menu.set_community(&bytes);
+        }
+        let len = unsafe { ice_replays() };
+        if let Some(bytes) = take_pending(len, MAX_LINES * (icebound::race::MAX_BYTES + 1024)) {
+            self.receive_world_replays(&bytes);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn receive_world_replays(&mut self, bytes: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Fetched {
+            id: i64,
+            recording: icebound::race::Recording,
+        }
+        #[derive(serde::Deserialize)]
+        struct Replays {
+            #[serde(default)]
+            runs: Vec<Fetched>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+        let Ok(replays) = serde_json::from_slice::<Replays>(bytes) else {
+            self.pending_lines = None;
+            self.set_status("Invalid replay response");
+            return;
+        };
+        if let Some(error) = replays.error {
+            self.pending_lines = None;
+            self.set_status(format!("Could not load replays: {error}"));
+            return;
+        }
+        for run in replays.runs {
+            self.world_replays.insert(run.id, run.recording);
+        }
+        match self.pending_lines.take() {
+            Some(PendingLines::New(picks)) if matches!(self.mode, AppMode::Menu) => {
+                self.show_lines(picks);
+            }
+            Some(PendingLines::Add(pick)) if matches!(self.mode, AppMode::Replay) => {
+                self.add_line(pick);
+            }
+            _ => {}
+        }
+    }
+
     fn update_menu(&mut self) {
         let before = self.settings;
-        let action = self
-            .menu
-            .update(self.records.entries.len(), &mut self.settings);
+        let action = self.menu.update(&self.records, &mut self.settings);
         if self.settings != before {
             if before.fullscreen != self.settings.fullscreen {
                 set_fullscreen(self.settings.fullscreen);
@@ -387,6 +452,16 @@ impl Game {
                 }
             }
             MenuAction::Play(choice) => self.play_course(choice),
+            MenuAction::Edit(MapChoice::Community(id)) => match self.menu.community_source(&id) {
+                // Edit the creator's own copy; saving and publishing replace the public course.
+                Some(map) => {
+                    let path = PathBuf::from(format!("maps/{}.json", map.id));
+                    self.install_map(map, path.clone(), MapChoice::Saved(path));
+                    self.mode = AppMode::Editor;
+                    self.capture_cursor(false);
+                }
+                None => self.set_status("Only the creator can edit this course"),
+            },
             MenuAction::Edit(choice) => match self.prepare_choice(choice) {
                 Ok(()) => {
                     if matches!(self.current_choice, MapChoice::Saved(_)) {
@@ -399,9 +474,7 @@ impl Game {
                 Err(error) => self.set_status(error),
             },
             MenuAction::NewMap => self.start_new_editor_map(),
-            MenuAction::CompareReplays(indices) => {
-                self.start_replay_comparison(&indices);
-            }
+            MenuAction::CompareReplays(picks) => self.show_lines(picks),
             MenuAction::Refresh => {
                 let choice = self.menu.selected_choice();
                 if let Err(error) = self.prepare_choice(choice) {
@@ -433,6 +506,13 @@ impl Game {
             MapChoice::Saved(path) => {
                 let map = SkateMap::load(path).map_err(|error| error.to_string())?;
                 (map, path.clone())
+            }
+            MapChoice::Community(id) => {
+                let map = self
+                    .menu
+                    .community_map(id)
+                    .ok_or("Course unavailable. Refresh Community.")?;
+                (map, PathBuf::from(format!("maps/{id}.json")))
             }
         };
         self.install_map(map, map_path, choice);
@@ -480,6 +560,8 @@ impl Game {
         self.show_help = false;
         self.replay = None;
         self.replay_drag = None;
+        self.world_replays.clear();
+        self.pending_lines = None;
     }
 
     fn return_to_menu(&mut self) {
@@ -694,7 +776,10 @@ impl Game {
             self.set_status(format!("Replay export failed: {error}"));
         } else {
             #[cfg(target_arch = "wasm32")]
-            if matches!(self.current_choice, MapChoice::Default(_)) {
+            if matches!(
+                self.current_choice,
+                MapChoice::Default(_) | MapChoice::Community(_)
+            ) {
                 #[link(wasm_import_module = "env")]
                 unsafe extern "C" {
                     fn ice_submit();
@@ -751,7 +836,8 @@ impl Game {
             entry.player,
             format_time(entry.time)
         );
-        self.start_replay(samples, label)
+        let run = ReplayRun::new(label, samples).with_pick(ReplayPick::Local(0));
+        ReplayState::new_comparison(vec![run]).is_some_and(|replay| self.enter_replay(replay))
     }
 
     fn start_leaderboard_replay(&mut self, index: usize) -> bool {
@@ -771,47 +857,122 @@ impl Game {
             entry.player,
             format_time(entry.time)
         );
-        self.start_replay(samples, label)
+        let run = ReplayRun::new(label, samples).with_pick(ReplayPick::Local(index));
+        ReplayState::new_comparison(vec![run]).is_some_and(|replay| self.enter_replay(replay))
     }
 
-    fn start_replay_comparison(&mut self, indices: &[usize]) -> bool {
-        let mut runs = Vec::with_capacity(indices.len());
-        for index in indices {
-            let Some(entry) = self.records.entries.get(*index) else {
-                continue;
-            };
-            let samples = match entry.playback(&self.map) {
-                Ok(samples) => samples,
-                Err(error) => {
-                    self.set_status(error);
-                    return false;
-                }
-            };
-            runs.push(ReplayRun::new(
-                format!(
-                    "#{}  {}  |  {}",
-                    index + 1,
-                    entry.player,
-                    format_time(entry.time)
-                ),
-                samples,
-            ));
+    /// Opens a replay with the chosen leaderboard runs, fetching world runs first.
+    fn show_lines(&mut self, picks: Vec<ReplayPick>) {
+        if self.fetch_world_runs(&picks) {
+            self.pending_lines = Some(PendingLines::New(picks));
+            return;
         }
-        let Some(replay) = ReplayState::new_comparison(runs) else {
-            self.set_status("The selected records do not contain replay data");
-            return false;
-        };
-        self.enter_replay(replay)
+        let mut runs = Vec::with_capacity(picks.len());
+        for pick in picks {
+            match self.build_line(pick) {
+                Ok(run) => runs.push(run),
+                Err(error) => return self.set_status(error),
+            }
+        }
+        match ReplayState::new_comparison(runs) {
+            Some(replay) => {
+                self.enter_replay(replay);
+            }
+            None => self.set_status("The selected records do not contain replay data"),
+        }
     }
 
-    fn start_replay(&mut self, samples: Vec<GhostSample>, label: String) -> bool {
-        let Some(replay) = ReplayState::new(samples, label) else {
-            return false;
+    /// Adds or removes one leaderboard run in the open replay.
+    fn toggle_line(&mut self, pick: ReplayPick) {
+        let Some(replay) = &mut self.replay else {
+            return;
         };
-        self.enter_replay(replay)
+        if let Some(index) = replay.runs().iter().position(|run| run.pick == Some(pick)) {
+            if replay.remove_run(index) {
+                self.sync_replay_gates();
+            } else {
+                self.set_status("A replay keeps at least one line");
+            }
+            return;
+        }
+        if replay.runs().len() >= MAX_LINES {
+            return self.set_status(format!("Up to {MAX_LINES} lines at once"));
+        }
+        if self.fetch_world_runs(&[pick]) {
+            self.pending_lines = Some(PendingLines::Add(pick));
+            return;
+        }
+        self.add_line(pick);
     }
 
-    fn enter_replay(&mut self, replay: ReplayState) -> bool {
+    fn add_line(&mut self, pick: ReplayPick) {
+        match self.build_line(pick) {
+            Ok(run) => {
+                if let Some(replay) = &mut self.replay
+                    && replay.runs().len() < MAX_LINES
+                    && replay.runs().iter().all(|line| line.pick != Some(pick))
+                {
+                    replay.add_run(run);
+                    self.status_ttl = 0.;
+                }
+            }
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    /// Requests verified recordings not yet downloaded. Returns true while waiting.
+    fn fetch_world_runs(&mut self, picks: &[ReplayPick]) -> bool {
+        let missing: Vec<i64> = picks
+            .iter()
+            .filter_map(|pick| match pick {
+                ReplayPick::World(id) if !self.world_replays.contains_key(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if missing.is_empty() {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            #[link(wasm_import_module = "env")]
+            unsafe extern "C" {
+                fn ice_compare(ids: *const u8, len: usize);
+            }
+            let ids = serde_json::to_vec(&missing).expect("serializable ids");
+            unsafe { ice_compare(ids.as_ptr(), ids.len()) }
+            self.set_status("Loading verified replays...");
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.set_status("World records need the ranking server");
+            true
+        }
+    }
+
+    fn build_line(&self, pick: ReplayPick) -> Result<ReplayRun, String> {
+        let course = course_of(&self.current_choice);
+        let line = self
+            .menu
+            .board
+            .line(pick, course.as_deref(), &self.records)
+            .ok_or("Leaderboard changed. Refresh and try again.")?;
+        let samples = match pick {
+            ReplayPick::Local(index) => self.records.entries[index].playback(&self.map)?,
+            ReplayPick::World(id) => self
+                .world_replays
+                .get(&id)
+                .ok_or("Replay not downloaded")?
+                .playback(&self.map, line.time)?,
+        };
+        Ok(ReplayRun::new(line.label(), samples).with_pick(pick))
+    }
+
+    /// Gate splits on the HUD follow the primary (first) line.
+    fn sync_replay_gates(&mut self) {
+        let Some(replay) = &self.replay else {
+            return;
+        };
         self.race.gates = Gates::new(&self.map);
         self.race.gates.splits.extend(
             replay.runs()[0]
@@ -819,8 +980,12 @@ impl Game {
                 .iter()
                 .filter_map(|s| s.gate.map(|index| (index, s.time))),
         );
+    }
+
+    fn enter_replay(&mut self, replay: ReplayState) -> bool {
         self.status_ttl = 0.;
         self.replay = Some(replay);
+        self.sync_replay_gates();
         self.replay_drag = None;
         self.mode = AppMode::Replay;
         self.show_help = false;
@@ -830,6 +995,28 @@ impl Game {
     }
 
     fn update_replay(&mut self, delta: f32) {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.phase() == ReplayPhase::Overview)
+        {
+            if is_key_pressed(KeyCode::L) {
+                self.replay_board = !self.replay_board;
+            }
+            if self.replay_board && replay_board_area().contains(Vec2::from(mouse_position())) {
+                let course = course_of(&self.current_choice);
+                if let Some(pick) = self.menu.board.update(
+                    replay_board_area(),
+                    REPLAY_STYLE,
+                    course.as_deref(),
+                    &self.records,
+                ) {
+                    self.toggle_line(pick);
+                }
+                self.replay_drag = None;
+                return;
+            }
+        }
         let Some(replay) = &mut self.replay else {
             return;
         };
@@ -962,7 +1149,7 @@ impl Game {
         if self.race.finished() {
             let campaign = match self.current_choice {
                 MapChoice::Default(index) => Some(&crate::map::DEFAULT_MAPS[index]),
-                MapChoice::Saved(_) => None,
+                MapChoice::Saved(_) | MapChoice::Community(_) => None,
             };
             draw_finish(
                 &self.map.name,
@@ -1059,6 +1246,23 @@ impl Game {
                 replay.elapsed(),
                 replay.duration(),
             );
+            let area = replay_board_area();
+            if self.replay_board {
+                let course = course_of(&self.current_choice);
+                let shown: Vec<_> = replay.runs().iter().map(|run| run.pick).collect();
+                draw_text(
+                    "CLICK A RUN TO ADD OR REMOVE ITS LINE   /   L: HIDE",
+                    area.x,
+                    area.y - 6.,
+                    13.,
+                    GOLD,
+                );
+                self.menu
+                    .board
+                    .draw(area, REPLAY_STYLE, course.as_deref(), &self.records, &shown);
+            } else {
+                draw_text("L: SHOW LEADERBOARD", area.x, area.y - 6., 13., GOLD);
+            }
             return;
         }
 
@@ -1108,6 +1312,25 @@ impl Game {
         self.status = status.into();
         self.status_ttl = 4.0;
     }
+}
+
+/// Leaderboard panel beside the replay heatmap, above the input display.
+fn replay_board_area() -> Rect {
+    Rect::new(16., 106., 340., (screen_height() - 398.).max(150.))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_pending(len: i32, limit: usize) -> Option<Vec<u8>> {
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn ice_copy(dest: *mut u8, len: usize);
+    }
+    if len <= 0 || len as usize > limit {
+        return None;
+    }
+    let mut bytes = vec![0; len as usize];
+    unsafe { ice_copy(bytes.as_mut_ptr(), bytes.len()) }
+    Some(bytes)
 }
 
 fn race_keys(down: impl Fn(KeyCode) -> bool) -> [bool; 4] {

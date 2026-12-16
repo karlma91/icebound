@@ -11,7 +11,7 @@ use axum::{
 use boards::Boards;
 use icebound::{
     map::SkateMap,
-    race::{MAX_BYTES, Recording, verify, verify_custom},
+    race::{MAX_BYTES, Recording, verify_campaign, verify_community, verify_custom},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -173,13 +173,31 @@ async fn upload(
 
 async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>, Error> {
     let (key, bytes, permit) = upload(&app, request, MAX_BYTES).await?;
-    let (verified, bytes) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        verify(&bytes).map(|result| (result, bytes))
+    let rejected = |reason| Error(StatusCode::UNPROCESSABLE_ENTITY, reason);
+    let (recording, bytes) = tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<Recording>(&bytes).map(|recording| (recording, bytes))
     })
     .await
     .map_err(internal)?
-    .map_err(|reason| Error(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
+    .map_err(|_| rejected("invalid recording JSON"))?;
+    // Community runs are checked against the server's own copy of the published map.
+    let course = match recording.map_id() {
+        id if id.starts_with("community-") => {
+            let id = id.to_owned();
+            Some(app.query(move |db| db.community_map(&id)).await?)
+        }
+        _ => None,
+    };
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match course {
+            Some(map) => verify_community(&map, recording),
+            None => verify_campaign(recording),
+        }
+    })
+    .await
+    .map_err(internal)?
+    .map_err(rejected)?;
     app.query(move |db| db.rank(&key, verified, &bytes))
         .await
         .map(Json)

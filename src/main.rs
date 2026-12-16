@@ -2,6 +2,7 @@ mod award;
 mod editor;
 mod game;
 use icebound::{gates, map, physics, records};
+mod leaderboard;
 mod menu;
 mod mouse_capture;
 mod render;
