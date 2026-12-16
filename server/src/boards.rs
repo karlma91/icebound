@@ -192,11 +192,14 @@ mod tests {
         let mut map = SkateMap::default_map(0);
         map.id = "custom-12".into();
         let mut race = icebound::race::Race::new(&map);
-        for _ in 0..1700 {
+        for _ in 0..4800 {
             race.tick(
                 &map,
                 icebound::race::Input::new([true, false, false, false], [0., 0.], false),
             );
+            if race.finished() {
+                break;
+            }
         }
         let check = |map: &SkateMap| icebound::race::verify_custom(map, race.recording().clone());
         let run = check(&map).unwrap();
@@ -227,7 +230,7 @@ mod tests {
     fn finish(delay: usize) -> Vec<u8> {
         let map = SkateMap::default_map(0);
         let mut race = Race::new(&map);
-        for tick in 0..3000 {
+        for tick in 0..4800 {
             race.tick(
                 &map,
                 Input::new(

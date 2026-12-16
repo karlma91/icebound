@@ -11,7 +11,7 @@ const W: [bool; 4] = [true, false, false, false];
 fn first_light() -> Race {
     let map = SkateMap::default_map(0);
     let mut race = Race::new(&map);
-    for _ in 0..2400 {
+    for _ in 0..4800 {
         race.tick(&map, Input::new(W, [0., 0.], false));
         if race.finished() {
             return race;
@@ -92,7 +92,7 @@ fn live_inputs_rebuild_every_tick_after_json_roundtrip() {
     assert!(!race.started());
     let mut states = vec![race.player];
     let mut checkpoint_reset = None;
-    for i in 0..4000 {
+    for i in 0..9600 {
         let mut keys = W;
         if i < 20 {
             keys[3] = true;
@@ -169,7 +169,7 @@ fn compressed_recording_must_end_on_the_exact_finish_tick() {
     let mut payload = serde_json::to_value(race.recording()).unwrap();
     assert_eq!(payload["inputs"].as_array().unwrap().len(), 1);
     let n = payload["inputs"][0][0].as_u64().unwrap();
-    assert_eq!(n, 1633);
+    assert_eq!(n, 3080);
     for (ticks, reason) in [
         (0, "invalid replay length"),
         (n - 1, "no valid finish"),
@@ -225,16 +225,20 @@ fn verifier_accepts_only_supported_campaign_inputs() {
 fn verifier_does_not_award_a_finish_with_missing_gates() {
     let map = SkateMap::default_map(0);
     let mut race = Race::new(&map);
-    // Sidestep the gate, return to the centerline and cross the finish.
+    // Skirt the checkpoint's opening on the snow shoulder, glide back to the
+    // centerline and cross the finish without ever collecting the gate.
     let mut locked = false;
-    for i in 0..3000 {
-        let angle = match i {
-            0 => std::f32::consts::FRAC_PI_2,
-            245 | 1300 => -std::f32::consts::FRAC_PI_2,
-            1545 => std::f32::consts::FRAC_PI_2,
-            _ => 0.,
-        };
-        let (_, crossing) = race.tick(&map, Input::new(W, [angle, 0.], false));
+    for _ in 0..9600 {
+        let pos = race.player.position;
+        let offset = 17.
+            * ((pos.x - 150.).clamp(0., 150.) / 150.)
+            * ((660. - pos.x).clamp(0., 140.) / 140.);
+        let desired = (540. + offset - pos.z).atan2(100.);
+        let err = (desired - race.player.yaw + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        let look = (err * 0.35).clamp(-0.03, 0.03);
+        let (_, crossing) = race.tick(&map, Input::new(W, [look, 0.], false));
         if matches!(crossing, Some(icebound::gates::Crossing::Locked(1))) {
             locked = true;
             break;
