@@ -3,6 +3,8 @@
 
 use macroquad::prelude::*;
 
+use crate::text::{draw_text, measure_text};
+
 use crate::{
     menu::{draw_centered_text, draw_fitted, draw_menu_button},
     records::RecordBook,

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 use macroquad::prelude::*;
+
+use crate::text::{draw_text, measure_text};
 mod pieces;
 use pieces::{Group, Piece, STRAIGHTS};
 
@@ -695,7 +697,7 @@ impl EditorState {
             58.0,
             Color::from_rgba(14, 26, 38, 255),
         );
-        draw_text("ICEBOUND  /  TRACK EDITOR", 24.0, 34.0, 25.0, WHITE);
+        let title = draw_text("ICEBOUND  /  TRACK EDITOR", 24.0, 34.0, 25.0, WHITE);
         draw_text(
             if self.wall_mode {
                 "WALL MODE  |  click grid edge   F1-F4: material   wheel: zoom   MMB/arrows: pan"
@@ -711,7 +713,7 @@ impl EditorState {
             } else {
                 "TILE MODE  |  click tiles: select/paint   wheel: zoom   Q/E: rotate   M: flip"
             },
-            326.0,
+            24.0 + title.width + 28.0,
             32.0,
             17.0,
             Color::from_rgba(174, 199, 212, 255),

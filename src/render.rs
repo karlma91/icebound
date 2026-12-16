@@ -1,5 +1,7 @@
 use macroquad::prelude::*;
 
+use crate::text::{draw_text, measure_text};
+
 use crate::{
     award::{Medal, padlock},
     gates::Gates,
@@ -226,20 +228,23 @@ pub fn draw_replay_overview(
         16.0,
         Color::from_rgba(165, 199, 214, 255),
     );
-    draw_text(
-        "RED: lost or missed speed   GREEN: optimal speed creation",
-        screen_width() - 458.0,
-        43.0,
-        17.0,
-        Color::from_rgba(183, 209, 220, 255),
-    );
-    draw_text(
-        "Drag: pan   Wheel: zoom   R: reset   Arrows: seek   Space: play",
-        screen_width() - 520.0,
-        67.0,
-        15.0,
-        GOLD,
-    );
+    for (text, y, size, color) in [
+        (
+            "RED: lost or missed speed   GREEN: optimal speed creation",
+            43.0,
+            17.0,
+            Color::from_rgba(183, 209, 220, 255),
+        ),
+        (
+            "Drag: pan   Wheel: zoom   R: reset   Arrows: seek   Space: play",
+            67.0,
+            15.0,
+            GOLD,
+        ),
+    ] {
+        let width = measure_text(text, None, size as u16, 1.0).width;
+        draw_text(text, screen_width() - width - 28.0, y, size, color);
+    }
 
     draw_replay_run_times(runs);
     if let Some(sample) = sample_ghost(&runs[0].samples, elapsed) {
@@ -768,7 +773,15 @@ pub fn draw_replay_hud(sample: GhostSample, label: &str, duration: f32, complete
         34.0,
         speed_creation_color(sample.speed_creation),
     );
-    draw_text("KM/H", screen_width() - 88.0, 47.0, 16.0, LIGHTGRAY);
+    let speed = format!("{:05.1}", sample.speed * 3.6);
+    let speed_width = measure_text(&speed, None, 34, 1.0).width;
+    draw_text(
+        "KM/H",
+        (screen_width() - 210.0 + speed_width + 10.0).max(screen_width() - 88.0),
+        47.0,
+        16.0,
+        LIGHTGRAY,
+    );
     draw_text_shadow(
         &format_time(sample.time),
         screen_width() - 210.0,

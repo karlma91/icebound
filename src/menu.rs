@@ -2,6 +2,8 @@ use std::{error::Error, path::PathBuf};
 
 use macroquad::prelude::*;
 
+use crate::text::{draw_text, measure_text};
+
 use crate::{
     award::{Medal, padlock},
     leaderboard::{Leaderboard, MAX_LINES, MENU_STYLE, ReplayPick},
@@ -304,13 +306,13 @@ impl MainMenu {
         match self.tab {
             MenuTab::Settings => unreachable!(),
             MenuTab::Maps => {
-                if let Some(index) = clicked_default_leaderboard()
+                if let Some((index, button)) =
+                    clicked_card_button(DEFAULT_MAPS.len(), default_card_buttons)
                     && self.lock_reason(index).is_none()
                 {
                     self.selected_default = index;
                     self.current_choice = MapChoice::Default(index);
-                    self.open_leaderboard();
-                    return MenuAction::Preview(self.current_choice.clone());
+                    return self.card_action(button);
                 }
                 if self.handle_default_navigation() {
                     self.status = None;
@@ -320,13 +322,13 @@ impl MainMenu {
                 }
             }
             MenuTab::SavedMaps => {
-                if let Some(index) = clicked_saved_leaderboard(self.saved_maps.len())
+                if let Some((index, button)) =
+                    clicked_card_button(self.saved_maps.len(), saved_card_buttons)
                     && let Some(saved) = self.saved_maps.get(index)
                 {
                     self.selected_saved = index;
                     self.current_choice = saved.choice.clone();
-                    self.open_leaderboard();
-                    return MenuAction::Preview(self.current_choice.clone());
+                    return self.card_action(button);
                 }
                 if navigate_cards(&mut self.selected_saved, self.saved_maps.len())
                     && let Some(saved) = self.saved_maps.get(self.selected_saved)
@@ -337,13 +339,13 @@ impl MainMenu {
                 }
             }
             MenuTab::Community => {
-                if let Some(index) = clicked_saved_leaderboard(self.community.len())
+                if let Some((index, button)) =
+                    clicked_card_button(self.community.len(), saved_card_buttons)
                     && let Some(entry) = self.community.get(index)
                 {
                     self.selected_community = index;
                     self.current_choice = entry.card.choice.clone();
-                    self.open_leaderboard();
-                    return MenuAction::Preview(self.current_choice.clone());
+                    return self.card_action(button);
                 }
                 if navigate_cards(&mut self.selected_community, self.community.len())
                     && let Some(entry) = self.community.get(self.selected_community)
@@ -380,6 +382,15 @@ impl MainMenu {
             return self.editor_action();
         }
         MenuAction::None
+    }
+
+    /// A card's LEADERBOARD (0) or START (1) button, for the card just selected.
+    fn card_action(&mut self, button: usize) -> MenuAction {
+        if button == 1 {
+            return self.play_action();
+        }
+        self.open_leaderboard();
+        MenuAction::Preview(self.current_choice.clone())
     }
 
     fn open_leaderboard(&mut self) {
@@ -903,11 +914,9 @@ impl MainMenu {
             }
             let compact = h < 66.;
             let preview = w * 0.48;
-            if !compact {
-                self.default_previews[index]
-                    .draw_route(Rect::new(x + 15., y + 36., preview - 22., h - 50.), accent);
-            }
-            let left = if compact { x + 10. } else { x + preview + 8. };
+            let buttons = default_card_buttons(index);
+            // Short cards move the status beside the buttons to the left column.
+            let beside = buttons[0].1 >= y + 46.;
             let text = if new {
                 "NEW UNLOCK"
             } else if let Some(m) = medal {
@@ -917,32 +926,40 @@ impl MainMenu {
             } else {
                 "UNLOCKED"
             };
-            let avail = if compact {
-                w * 0.42
+            let status = medal.map_or(crate::scenery::MINT, Medal::color);
+            let time = best.map(format_time);
+            if compact {
+                draw_fitted(text, x + 10., y + 39., w * 0.42, 16., status);
+            } else if beside {
+                self.default_previews[index]
+                    .draw_route(Rect::new(x + 15., y + 36., preview - 22., h - 50.), accent);
+                let left = x + preview + 8.;
+                let avail = corner.x - badge - 5. - left;
+                draw_fitted(text, left, y + 39., avail, 16., status);
+                if let Some(time) = &time {
+                    if buttons[0].1 >= y + 66. {
+                        draw_fitted(time, left, y + 59., x + w - left - 6., 18., WHITE);
+                    } else {
+                        let width = measure_text(text, None, 16, 1.).width + 8.;
+                        draw_fitted(time, left + width, y + 39., avail - width, 16., WHITE);
+                    }
+                }
             } else {
-                corner.x - badge - 5. - left
-            };
-            draw_fitted(
-                text,
-                left,
-                y + 39.,
-                avail,
-                16.,
-                medal.map_or(crate::scenery::MINT, Medal::color),
-            );
-            if h >= 91.
-                && let Some(time) = best
-            {
-                draw_fitted(
-                    &format_time(time),
-                    left,
-                    y + 59.,
-                    x + w - left - 6.,
-                    18.,
-                    WHITE,
-                );
+                let width = buttons[0].0 - x - 22.;
+                draw_fitted(text, x + 12., y + 41., width, 15., status);
+                let mut top = y + 47.;
+                if let Some(time) = &time {
+                    draw_fitted(time, x + 12., y + 60., width, 15., WHITE);
+                    top = y + 66.;
+                }
+                if y + h - 8. - top >= 10. {
+                    self.default_previews[index].draw_route(
+                        Rect::new(x + 15., top, width - 6., y + h - 8. - top),
+                        accent,
+                    );
+                }
             }
-            draw_leaderboard_button(default_leaderboard_button_rect(index));
+            draw_card_buttons(buttons);
         }
         let slot = ((screen_width() - 398.) / 3.).min(192.);
         let y = screen_height() - 102.;
@@ -1099,19 +1116,18 @@ fn clicked_saved_card(count: usize) -> Option<usize> {
     (0..count).find(|index| point_in_rect(mouse_position(), saved_card_rect(*index)))
 }
 
-fn clicked_default_leaderboard() -> Option<usize> {
+/// Finds a pressed card button: (card index, 0 = LEADERBOARD / 1 = START).
+fn clicked_card_button(count: usize, buttons: fn(usize) -> [Rect4; 2]) -> Option<(usize, usize)> {
     if !is_mouse_button_pressed(MouseButton::Left) {
         return None;
     }
-    (0..DEFAULT_MAPS.len())
-        .find(|index| point_in_rect(mouse_position(), default_leaderboard_button_rect(*index)))
-}
-
-fn clicked_saved_leaderboard(count: usize) -> Option<usize> {
-    if !is_mouse_button_pressed(MouseButton::Left) {
-        return None;
-    }
-    (0..count).find(|index| point_in_rect(mouse_position(), saved_leaderboard_button_rect(*index)))
+    let mouse = mouse_position();
+    (0..count).find_map(|index| {
+        buttons(index)
+            .iter()
+            .position(|rect| point_in_rect(mouse, *rect))
+            .map(|button| (index, button))
+    })
 }
 
 fn play_button_hovered() -> bool {
@@ -1152,24 +1168,40 @@ fn saved_card_rect(index: usize) -> (f32, f32, f32, f32) {
     let left = 42.0;
     let width = (screen_width() - left * 2.0 - gap) / columns as f32;
     let x = left + (index % columns) as f32 * (width + gap);
-    let y = 196.0 + (index / columns) as f32 * 104.0;
-    (x, y, width, 86.0)
+    let y = 196.0 + (index / columns) as f32 * 122.0;
+    (x, y, width, 106.0)
 }
 
-fn default_leaderboard_button_rect(index: usize) -> (f32, f32, f32, f32) {
+type Rect4 = (f32, f32, f32, f32);
+
+/// LEADERBOARD stacked over START in a card's bottom-right corner,
+/// side by side when the card is too short to stack them.
+fn card_buttons(card: Rect4, width: f32) -> [Rect4; 2] {
+    let (x, y, w, h) = card;
+    let height = ((h - 40.) / 2. - 3.).clamp(20., 32.);
+    let left = x + w - width - 8.;
+    let bottom = y + h - height - 7.;
+    if h < 84. {
+        let half = (width - 4.) * 0.5;
+        return [
+            (left, bottom, half, height),
+            (left + half + 4., bottom, half, height),
+        ];
+    }
+    [
+        (left, bottom - height - 4., width, height),
+        (left, bottom, width, height),
+    ]
+}
+
+fn default_card_buttons(index: usize) -> [Rect4; 2] {
     let card = default_card_rect(index);
-    let width = (card.2 * 0.55 - 22.).min(100.);
-    (
-        card.0 + card.2 - width - 6.,
-        card.1 + card.3 - 25.,
-        width,
-        20.,
-    )
+    card_buttons(card, (card.2 * 0.52 - 12.).min(190.))
 }
 
-fn saved_leaderboard_button_rect(index: usize) -> (f32, f32, f32, f32) {
+fn saved_card_buttons(index: usize) -> [Rect4; 2] {
     let card = saved_card_rect(index);
-    (card.0 + card.2 - 105.0, card.1 + card.3 - 31.0, 88.0, 22.0)
+    card_buttons(card, (card.2 * 0.25 - 16.).clamp(96., 180.))
 }
 
 fn board_area() -> Rect {
@@ -1231,14 +1263,14 @@ fn draw_cards<'a>(
         draw_text(
             &saved.id,
             rect.0 + 18.0,
-            rect.1 + 68.0,
+            rect.1 + 78.0,
             13.0,
             Color::from_rgba(153, 187, 201, 255),
         );
         draw_fitted(
             &saved.detail,
             rect.0 + 18.0,
-            rect.1 + rect.3 - 38.0,
+            rect.1 + 56.0,
             rect.2 * 0.5 - 18.,
             13.0,
             Color::from_rgba(123, 157, 172, 255),
@@ -1248,12 +1280,12 @@ fn draw_cards<'a>(
                 .best_time
                 .map(format_time)
                 .unwrap_or_else(|| "NO TIME".to_owned()),
-            rect.0 + rect.2 - 82.0,
-            rect.1 + 32.0,
+            rect.0 + rect.2 - 92.0,
+            rect.1 + 27.0,
             16.0,
             SKYBLUE,
         );
-        draw_leaderboard_button(saved_leaderboard_button_rect(index));
+        draw_card_buttons(saved_card_buttons(index));
     }
     if !any {
         draw_centered_text(
@@ -1299,7 +1331,12 @@ fn draw_card_background(rect: (f32, f32, f32, f32), selected: bool) {
     );
 }
 
-fn draw_leaderboard_button(rect: (f32, f32, f32, f32)) {
+fn draw_card_buttons([leaderboard, start]: [Rect4; 2]) {
+    draw_card_button(leaderboard, "LEADERBOARD", SKYBLUE);
+    draw_card_button(start, "START", LIME);
+}
+
+fn draw_card_button(rect: Rect4, label: &str, color: Color) {
     let hovered = point_in_rect(mouse_position(), rect);
     draw_rectangle(
         rect.0,
@@ -1318,14 +1355,17 @@ fn draw_leaderboard_button(rect: (f32, f32, f32, f32)) {
         rect.2,
         rect.3,
         if hovered { 2.0 } else { 1.0 },
-        if hovered { WHITE } else { SKYBLUE },
+        if hovered { WHITE } else { color },
     );
+    let size = (rect.3 * 0.6).clamp(11., 18.);
+    let width = measure_text(label, None, size as u16, 1.).width;
+    let fitted = size * ((rect.2 - 8.) / width.max(1.)).min(1.);
     draw_centered_text(
-        "LEADERBOARD",
+        label,
         rect.0 + rect.2 * 0.5,
-        rect.1 + 14.5,
-        10.0,
-        if hovered { WHITE } else { SKYBLUE },
+        rect.1 + rect.3 * 0.5 + fitted * 0.36 * crate::text::FONT_SCALE,
+        fitted,
+        if hovered { WHITE } else { color },
     );
 }
 

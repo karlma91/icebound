@@ -10,9 +10,13 @@ mod replay;
 mod scenery;
 mod settings;
 mod sound;
+mod text;
 mod tile_texture;
 
 use macroquad::prelude::*;
+
+#[cfg(target_arch = "wasm32")]
+use text::measure_text;
 
 use game::{Game, command_line_settings, print_help};
 

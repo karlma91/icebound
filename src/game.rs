@@ -3,6 +3,8 @@ use std::{collections::HashMap, path::PathBuf};
 use icebound::race::{FIXED_DT, Input, Race};
 use macroquad::prelude::*;
 
+use crate::text::draw_text;
+
 use crate::{
     editor::{EditorAction, EditorState},
     gates::{Crossing, Gates},

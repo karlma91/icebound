@@ -1,5 +1,7 @@
 use icebound::storage as fs;
 use macroquad::prelude::*;
+
+use crate::text::{draw_text, measure_text};
 use serde::{Deserialize, Serialize};
 
 const PATH: &str = "icebound-settings.json";
