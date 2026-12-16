@@ -666,6 +666,42 @@ pub struct SkateMap {
 }
 
 impl SkateMap {
+    pub fn valid_name(name: &str) -> bool {
+        let name = name.trim();
+        (1..=32).contains(&name.len())
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b" ._-'!".contains(&c))
+            && name.bytes().any(|c| c.is_ascii_alphanumeric())
+            && !name.eq_ignore_ascii_case("Untitled Custom Map")
+            && !name.eq_ignore_ascii_case("Untitled iceway")
+    }
+
+    pub fn validate_public(&self) -> Result<(), &'static str> {
+        if !Self::valid_name(&self.name) || self.name != self.name.trim() {
+            return Err("Enter a course name");
+        }
+        if !self
+            .id
+            .strip_prefix("custom-")
+            .is_some_and(|s| (1..=20).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Err("Invalid custom course ID");
+        }
+        if !(1..=MAP_VERSION).contains(&self.version)
+            || !(2..=128).contains(&self.width)
+            || !(2..=128).contains(&self.height)
+            || self.cells.len() != self.width * self.height
+            || !self.spawn_yaw.is_finite()
+            || self.spawn_yaw.abs() > std::f32::consts::TAU
+            || self.cells.iter().any(|c| c.rotation > 3)
+        {
+            return Err("Invalid course dimensions or orientation");
+        }
+        self.validate()
+            .map_err(|_| "Check the start, finish and turn pieces")
+    }
+
     pub fn blank(width: usize, height: usize, id: impl Into<String>) -> Self {
         let mut map = Self {
             version: MAP_VERSION,
@@ -1144,6 +1180,9 @@ impl SkateMap {
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
+        if !Self::valid_name(&self.name) {
+            return Err("Enter a course name".into());
+        }
         self.validate()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {

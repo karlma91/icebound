@@ -40,7 +40,7 @@ impl Gates {
     }
 
     pub fn advance(&mut self, map: &SkateMap, from: Vec3, to: Vec3, time: f32) -> Option<Crossing> {
-        // At 120 Hz a step is at most 0.6 m; the opening ends well inside the cell.
+        // At 1,000 km/h a tick covers <2.32 m; the opening ends 10 m inside the cell.
         let (x, z, cell) = map.cell_at_world(to)?;
         if !matches!(cell.kind, TileKind::Checkpoint | TileKind::Finish) {
             return None;

@@ -2,27 +2,24 @@ use std::path::PathBuf;
 
 use macroquad::prelude::*;
 mod pieces;
-use pieces::{Group, Piece};
+use pieces::{Group, Piece, STRAIGHTS};
 
 use crate::{
     map::{Edge, SkateMap, TileKind, WallKind},
     tile_texture,
 };
 
-const TILE_KEYS: [KeyCode; 13] = [
-    KeyCode::Key1,
-    KeyCode::Key2,
-    KeyCode::Key3,
-    KeyCode::Key4,
-    KeyCode::Key5,
-    KeyCode::Key6,
-    KeyCode::Key7,
-    KeyCode::Key8,
-    KeyCode::Key9,
-    KeyCode::Key0,
-    KeyCode::T,
-    KeyCode::Y,
-    KeyCode::U,
+const TILE_KEYS: [(KeyCode, TileKind); 10] = [
+    (KeyCode::Key1, TileKind::Snow),
+    (KeyCode::Key2, TileKind::Road),
+    (KeyCode::Key3, TileKind::Turn90),
+    (KeyCode::Key7, TileKind::Boost),
+    (KeyCode::Key8, TileKind::Start),
+    (KeyCode::Key9, TileKind::Checkpoint),
+    (KeyCode::Key0, TileKind::Finish),
+    (KeyCode::T, TileKind::Ramp),
+    (KeyCode::Y, TileKind::Bridge),
+    (KeyCode::U, TileKind::Jump),
 ];
 
 const PALETTE: [TileKind; 6] = [
@@ -54,10 +51,104 @@ fn choice_rect(index: usize) -> Rect {
         h - 8.,
     )
 }
+
+struct TurnPicker {
+    panel: Rect,
+    unit: f32,
+}
+
+impl TurnPicker {
+    fn new(width: f32, height: f32) -> Self {
+        let unit = ((width - 112.) / 16.)
+            .min((height - 160.) / 5.)
+            .clamp(12., 58.)
+            .floor();
+        let w = unit * 16. + 80.;
+        let h = unit * 5. + 134.;
+        Self {
+            panel: Rect::new((width - w) * 0.5, (height - h) * 0.5, w, h),
+            unit,
+        }
+    }
+
+    fn choices(&self, mut visit: impl FnMut(Rect, Piece)) {
+        let mut left = self.panel.x + 16.;
+        let center = self.panel.y + 70. + self.unit * 2.5;
+        for span in 1..=5 {
+            let size = self.unit * span.max(2) as f32;
+            let top = center - size * 0.5;
+            if span == 1 {
+                visit(
+                    Rect::new(left, top, size, size),
+                    Piece::Tile(TileKind::Turn90),
+                );
+            } else {
+                let sweep = Piece::Sweep(span);
+                sweep.cells(0, false, |x, z, kind| {
+                    visit(
+                        Rect::new(
+                            left + x as f32 * self.unit,
+                            top + z as f32 * self.unit,
+                            self.unit,
+                            self.unit,
+                        ),
+                        Piece::Tile(kind),
+                    );
+                });
+                visit(
+                    Rect::new(left, self.panel.y + self.panel.h - 46., size, 30.),
+                    sweep,
+                );
+            }
+            left += size + 12.;
+        }
+    }
+
+    fn at(&self, mouse: Vec2) -> Option<Piece> {
+        let mut hit = None;
+        self.choices(|rect, piece| {
+            if rect.contains(mouse) {
+                hit = Some(piece)
+            }
+        });
+        hit
+    }
+}
+
 const VIEW_LEFT: f32 = 24.0;
 const VIEW_TOP: f32 = 72.0;
 const VIEW_BOTTOM_PADDING: f32 = 150.0;
 
+#[test]
+fn turn_picker_exposes_every_occupied_square_once_and_no_legacy_bends() {
+    for (w, h) in [(640., 480.), (1080., 684.), (1920., 1080.)] {
+        let picker = TurnPicker::new(w, h);
+        let mut tiles = std::collections::HashSet::new();
+        let mut stamps = Vec::new();
+        picker.choices(|rect, piece| {
+            assert_eq!(picker.at(rect.center()), Some(piece));
+            assert!(picker.panel.contains(rect.center()));
+            match piece {
+                Piece::Tile(kind) => assert!(tiles.insert(kind)),
+                Piece::Sweep(n) => stamps.push(n),
+                _ => panic!("unexpected straight"),
+            }
+        });
+        assert_eq!(stamps, [2, 3, 4, 5]);
+        assert!(tiles.remove(&TileKind::Turn90));
+        for span in 2..=5 {
+            for col in 0..span {
+                for row in 0..span {
+                    let kind = TileKind::Arc { span, col, row };
+                    let intersects =
+                        kind.lane_offset(0., 1.) < 0.25 && kind.lane_offset(1., 0.) > -0.25;
+                    assert_eq!(tiles.remove(&kind), intersects);
+                }
+            }
+        }
+        assert!(tiles.is_empty());
+    }
+}
 pub enum EditorAction {
     None,
     Play,
@@ -67,6 +158,7 @@ pub struct EditorState {
     pub save_path: PathBuf,
     piece: Piece,
     picker: Option<Group>,
+    naming: Option<String>,
     rotation: u8,
     mirror: bool,
     wait_release: bool,
@@ -88,6 +180,7 @@ impl EditorState {
             save_path,
             piece: Piece::Tile(TileKind::Snow),
             picker: None,
+            naming: None,
             rotation: 0,
             mirror: false,
             wait_release: false,
@@ -107,6 +200,7 @@ impl EditorState {
 
     pub fn focus_on_start(&mut self, map: &SkateMap) {
         self.picker = None;
+        self.naming = None;
         self.view_tile = 32.0;
         if let Some(start) = map.start_position() {
             let (x, z) = SkateMap::world_to_cell(start);
@@ -118,14 +212,30 @@ impl EditorState {
 
     pub fn update(&mut self, map: &mut SkateMap, delta: f32) -> EditorAction {
         self.status_ttl = (self.status_ttl - delta).max(0.0);
+        if self.naming.is_some() {
+            self.update_name(map);
+            return EditorAction::None;
+        }
         if let Some(group) = self.picker {
             if is_mouse_button_pressed(MouseButton::Left) {
                 let mouse = mouse_position().into();
-                for (index, piece) in group.choices().into_iter().enumerate() {
-                    if choice_rect(index).contains(mouse) {
-                        self.choose(piece);
-                        break;
+                let selection = match group {
+                    Group::Turns => {
+                        let picker = TurnPicker::new(screen_width(), screen_height());
+                        let hit = picker.at(mouse);
+                        if hit.is_none() && picker.panel.contains(mouse) {
+                            return EditorAction::None;
+                        }
+                        hit
                     }
+                    Group::Straights => STRAIGHTS
+                        .into_iter()
+                        .enumerate()
+                        .find(|(i, _)| choice_rect(*i).contains(mouse))
+                        .map(|(_, piece)| piece),
+                };
+                if let Some(piece) = selection {
+                    self.choose(piece);
                 }
                 self.close_picker();
             } else if is_mouse_button_pressed(MouseButton::Right) {
@@ -182,6 +292,9 @@ impl EditorState {
     }
 
     pub fn close_picker(&mut self) -> bool {
+        if self.naming.take().is_some() {
+            return true;
+        }
         if self.picker.take().is_none() {
             return false;
         }
@@ -197,9 +310,14 @@ impl EditorState {
     }
 
     fn update_tile_selection(&mut self) {
-        for (index, key) in TILE_KEYS.into_iter().enumerate() {
+        if is_key_pressed(KeyCode::Key4) {
+            self.picker = Some(Group::Turns);
+        } else if is_key_pressed(KeyCode::Key5) {
+            self.picker = Some(Group::Straights);
+        }
+        for (key, kind) in TILE_KEYS {
             if is_key_pressed(key) {
-                self.choose(Piece::Tile(TileKind::ALL[index]));
+                self.choose(Piece::Tile(kind));
             }
         }
         if is_key_pressed(KeyCode::Delete) || is_key_pressed(KeyCode::Backspace) {
@@ -350,7 +468,7 @@ impl EditorState {
             } else {
                 self.piece
             };
-            if (piece.multi() || piece == Piece::Tile(TileKind::Start))
+            if (piece.has_preview() || piece == Piece::Tile(TileKind::Start))
                 && !is_mouse_button_pressed(MouseButton::Left)
                 && !is_key_pressed(KeyCode::Space)
             {
@@ -380,7 +498,7 @@ impl EditorState {
     }
 
     fn transform(&mut self, map: &mut SkateMap, amount: i8) {
-        if !self.wall_mode && self.piece.multi() {
+        if !self.wall_mode && self.piece.has_preview() {
             if amount == 0 {
                 self.mirror = !self.mirror;
             } else {
@@ -414,10 +532,125 @@ impl EditorState {
     }
 
     fn save_map(&mut self, map: &SkateMap) {
-        match map.save(&self.save_path) {
-            Ok(()) => self.set_status(format!("Saved {}", self.save_path.display())),
-            Err(error) => self.set_status(format!("Save failed: {error}")),
+        if let Err(error) = map.validate() {
+            self.set_status(format!("Save failed: {error}"));
+            return;
         }
+        while get_char_pressed().is_some() {}
+        self.naming = Some(if SkateMap::valid_name(&map.name) {
+            map.name.clone()
+        } else {
+            String::new()
+        });
+    }
+
+    fn name_button() -> Rect {
+        Rect::new(
+            screen_width() * 0.5 - 80.,
+            screen_height() * 0.5 + 44.,
+            160.,
+            36.,
+        )
+    }
+
+    fn update_name(&mut self, map: &mut SkateMap) {
+        let name = self.naming.as_mut().unwrap();
+        if is_key_pressed(KeyCode::Backspace) {
+            name.pop();
+        }
+        if is_key_pressed(KeyCode::A)
+            && (is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl))
+        {
+            name.clear();
+        }
+        while let Some(c) = get_char_pressed() {
+            if name.len() < 32 && (c.is_ascii_graphic() || c == ' ') {
+                name.push(c);
+            }
+        }
+        if !SkateMap::valid_name(name)
+            || !(is_key_pressed(KeyCode::Enter)
+                || (is_mouse_button_pressed(MouseButton::Left)
+                    && Self::name_button().contains(mouse_position().into())))
+        {
+            return;
+        }
+        let old = std::mem::replace(&mut map.name, name.trim().to_owned());
+        self.naming = None;
+        self.wait_release = true;
+        match map.save(&self.save_path) {
+            Ok(()) => {
+                self.set_status(format!("Saved locally: {}", map.name));
+                #[cfg(target_arch = "wasm32")]
+                crate::game::custom_event(map, false);
+            }
+            Err(error) => {
+                map.name = old;
+                self.set_status(format!("Save failed: {error}"));
+            }
+        }
+    }
+
+    fn draw_name(name: &str) {
+        let x = screen_width() * 0.5;
+        let y = screen_height() * 0.5;
+        let w = (screen_width() - 24.).min(510.);
+        let valid = SkateMap::valid_name(name);
+        draw_rectangle(
+            0.,
+            0.,
+            screen_width(),
+            screen_height(),
+            Color::new(0., 0.03, 0.09, 0.8),
+        );
+        draw_rectangle(x - w / 2., y - 106., w, 212., color_u8!(7, 20, 36, 255));
+        draw_centered_text(
+            "SAVE COURSE   /   ESC TO CANCEL",
+            x,
+            y - 73.,
+            20.,
+            crate::scenery::CYAN,
+        );
+        draw_rectangle(
+            x - w / 2. + 20.,
+            y - 52.,
+            w - 40.,
+            43.,
+            color_u8!(22, 50, 72, 255),
+        );
+        draw_centered_text(&format!("{name}_"), x, y - 22., 21., WHITE);
+        draw_centered_text(
+            if name.is_empty() {
+                "Enter a course name (1-32 characters)"
+            } else if valid {
+                "Enter to save locally"
+            } else {
+                "Use letters, numbers, spaces or . _ - ' !"
+            },
+            x,
+            y + 19.,
+            16.,
+            if valid { LIGHTGRAY } else { GOLD },
+        );
+        let r = Self::name_button();
+        draw_rectangle(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            if valid {
+                crate::scenery::CYAN
+            } else {
+                DARKGRAY
+            },
+        );
+        draw_centered_text(
+            "SAVE",
+            x,
+            r.y + 24.,
+            20.,
+            if valid { BLACK } else { LIGHTGRAY },
+        );
     }
 
     fn load_map(&mut self, map: &mut SkateMap) {
@@ -449,6 +682,9 @@ impl EditorState {
         if let Some(group) = self.picker {
             self.draw_picker(group);
         }
+        if let Some(name) = &self.naming {
+            Self::draw_name(name);
+        }
     }
 
     fn draw_header(&self) {
@@ -463,7 +699,7 @@ impl EditorState {
         draw_text(
             if self.wall_mode {
                 "WALL MODE  |  click grid edge   F1-F4: material   wheel: zoom   MMB/arrows: pan"
-            } else if self.piece.multi() {
+            } else if self.piece.has_preview() {
                 "Q/E rotate preview   M flip bend   Click to place   RMB erase cell"
             } else if self.piece == Piece::Tile(TileKind::Checkpoint) {
                 "GATES  |  All required, any order   Q/E: rotate line   [ ]: label   R: auto label"
@@ -560,7 +796,7 @@ impl EditorState {
                 draw_wall_line(px, py, layout.tile, edge, WallKind::Neon);
             }
         } else if let Some((x, z)) = layout.cell_at(mouse_x, mouse_y) {
-            if self.piece.multi() && !is_mouse_button_down(MouseButton::Right) {
+            if self.piece.has_preview() && !is_mouse_button_down(MouseButton::Right) {
                 let fits = self.piece.fits(map, x, z, self.rotation);
                 self.piece
                     .cells(self.rotation, self.mirror, |dx, dz, kind| {
@@ -617,11 +853,14 @@ impl EditorState {
         }
         for (i, k) in PALETTE.into_iter().enumerate() {
             let (active, label) = match k {
-                TileKind::Road => (
-                    Group::Straights.choices().contains(&self.piece),
-                    "STRAIGHTS +",
+                TileKind::Road => (STRAIGHTS.contains(&self.piece), "STRAIGHTS +"),
+                TileKind::Turn90 => (
+                    matches!(
+                        self.piece,
+                        Piece::Sweep(_) | Piece::Tile(TileKind::Turn90 | TileKind::Arc { .. })
+                    ),
+                    "TURNS +",
                 ),
-                TileKind::Turn90 => (Group::Turns.choices().contains(&self.piece), "TURNS +"),
                 _ => (self.piece == Piece::Tile(k), k.short_label()),
             };
             let rect = palette_rect(i);
@@ -685,8 +924,6 @@ impl EditorState {
     }
 
     fn draw_picker(&self, group: Group) {
-        let a = choice_rect(0);
-        let b = choice_rect(7);
         draw_rectangle(
             0.,
             0.,
@@ -694,6 +931,12 @@ impl EditorState {
             screen_height(),
             Color::new(0., 0.03, 0.09, 0.7),
         );
+        if group == Group::Turns {
+            self.draw_turn_picker();
+            return;
+        }
+        let a = choice_rect(0);
+        let b = choice_rect(7);
         draw_rectangle(
             a.x - 16.,
             a.y - 48.,
@@ -702,17 +945,14 @@ impl EditorState {
             color_u8!(7, 20, 36, 255),
         );
         draw_text(
-            match group {
-                Group::Turns => "TURNS  /  BENDS + SWEEPS",
-                Group::Straights => "STRAIGHTS  /  ROAD + SPECIAL",
-            },
+            "STRAIGHTS  /  ROAD + SPECIAL",
             a.x,
             a.y - 18.,
             21.,
             crate::scenery::CYAN,
         );
         draw_text("ESC  /  CLOSE", b.x + b.w - 103., a.y - 19., 15., LIGHTGRAY);
-        for (i, piece) in group.choices().into_iter().enumerate() {
+        for (i, piece) in STRAIGHTS.into_iter().enumerate() {
             self.card(
                 choice_rect(i),
                 piece,
@@ -721,6 +961,69 @@ impl EditorState {
                 false,
             );
         }
+    }
+
+    fn draw_turn_picker(&self) {
+        let picker = TurnPicker::new(screen_width(), screen_height());
+        let p = picker.panel;
+        let hovered = picker.at(mouse_position().into());
+        draw_rectangle(p.x, p.y, p.w, p.h, color_u8!(7, 20, 36, 255));
+        draw_text("TURNS", p.x + 16., p.y + 26., 22., crate::scenery::CYAN);
+        draw_text("ESC  /  CLOSE", p.x + p.w - 120., p.y + 26., 15., LIGHTGRAY);
+        draw_text(
+            "Pick a square or a full turn.",
+            p.x + 16.,
+            p.y + 50.,
+            16.,
+            WHITE,
+        );
+        picker.choices(|r, piece| {
+            let hot = hovered == Some(piece);
+            let active = piece == self.piece;
+            let border = if hot {
+                GOLD
+            } else if active {
+                crate::scenery::CYAN
+            } else {
+                color_u8!(46, 89, 122, 255)
+            };
+            match piece {
+                Piece::Sweep(span) => {
+                    draw_rectangle(r.x, r.y, r.w, r.h, color_u8!(19, 57, 81, 255));
+                    draw_centered_text(
+                        &format!("FULL {span}x{span}"),
+                        r.center().x,
+                        r.center().y + 5.,
+                        (r.w / 5.).min(15.),
+                        WHITE,
+                    );
+                }
+                Piece::Tile(kind) => {
+                    tile_texture::draw_turn_thumbnail(kind, r);
+                    if kind == TileKind::Turn90 {
+                        draw_centered_text("90 L/R", r.center().x, p.y + p.h - 26., 15., WHITE);
+                    }
+                    if hot || active {
+                        draw_rectangle(
+                            r.x,
+                            r.y,
+                            r.w,
+                            r.h,
+                            Color::new(border.r, border.g, border.b, 0.25),
+                        );
+                    }
+                }
+                Piece::Straight(_) => unreachable!(),
+            }
+            draw_rectangle_lines(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                if hot || active { 4. } else { 2. },
+                border,
+            );
+        });
     }
 
     fn draw_wall_palette(&self) {

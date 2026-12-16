@@ -938,19 +938,19 @@ pub fn draw_play_hud(player: &Player, state: HudState) {
         p - dir * 4. - dir.perp() * 5.,
         WHITE,
     );
-    draw_rectangle(width - 202., height - 117., 180., 76., panel);
+    draw_rectangle(width - 228., height - 117., 206., 76., panel);
     draw_text(
         format!("{:05.1}", player.speed() * 3.6),
-        width - 188.,
+        width - 214.,
         height - 74.,
         40.,
         WHITE,
     );
     draw_text("KM/H", width - 80., height - 74., 16., CYAN);
     draw_rectangle(
-        width - 186.,
+        width - 212.,
         height - 61.,
-        148. * (player.speed() / 72.).min(1.),
+        174. * (player.speed() / icebound::physics::MAX_SPEED).min(1.),
         5.,
         CYAN,
     );

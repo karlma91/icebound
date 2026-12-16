@@ -21,6 +21,26 @@ fn first_light() -> Race {
 }
 
 #[test]
+fn boost_reaches_1000_kmh_and_crosses_gate_at_full_speed() {
+    let mut map = SkateMap::blank(8, 5, "custom-1");
+    map.set(1, 2, TileKind::Start);
+    map.set(2, 2, TileKind::Boost);
+    map.set(3, 2, TileKind::Checkpoint);
+    map.set(4, 2, TileKind::Finish);
+    let mut race = Race::new(&map);
+    race.player.velocity = glam::Vec2::X * 275.;
+    for _ in 0..80 {
+        race.tick(&map, Input::new(W, [0., 0.], false));
+        if race.finished() {
+            break;
+        }
+    }
+    assert!(race.finished());
+    assert_eq!(race.gates.splits.len(), 1);
+    assert!((race.player.speed() * 3.6 - 1000.).abs() < 0.001);
+}
+
+#[test]
 fn brake_does_not_launch_reverse_or_turn_and_overrides_forward() {
     let map = SkateMap::default_map(0);
     for up in [false, true] {

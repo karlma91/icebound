@@ -1,6 +1,6 @@
 use crate::{Error, StatusCode};
 use icebound::{
-    map::DEFAULT_MAPS,
+    map::{DEFAULT_MAPS, SkateMap},
     race::{HZ, RULES, Verified, campaign_layout},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +27,11 @@ impl Boards {
                 UNIQUE(guest,course,rules,layout)
             );
             CREATE INDEX IF NOT EXISTS standings ON bests(course,rules,layout,ticks,id);
+            CREATE TABLE IF NOT EXISTS courses (
+                id TEXT PRIMARY KEY, guest TEXT NOT NULL REFERENCES guests(guest),
+                title TEXT NOT NULL, map BLOB NOT NULL, ticks INTEGER NOT NULL,
+                rules INTEGER NOT NULL, updated INTEGER NOT NULL
+            );
         ",
         )?;
         Ok(Self {
@@ -50,6 +55,46 @@ impl Boards {
             [key, name],
         )?;
         Ok(())
+    }
+
+    pub fn publish(&self, key: &str, map: &SkateMap, run: &Verified) -> Result<Value, Error> {
+        let data = serde_json::to_vec(map).map_err(crate::internal)?;
+        let written = self.db.execute(
+            "INSERT INTO courses(id,guest,title,map,ticks,rules,updated)
+            VALUES(?,?,?,?,?,?,unixepoch())
+            ON CONFLICT(id) DO UPDATE SET title=excluded.title,map=excluded.map,
+            ticks=excluded.ticks,rules=excluded.rules,updated=excluded.updated
+            WHERE courses.guest=excluded.guest",
+            params![map.id, key, map.name, data, run.ticks, run.rules],
+        )?;
+        if written == 0 {
+            return Err(Error(
+                StatusCode::FORBIDDEN,
+                "Only the original creator can update this course",
+            ));
+        }
+        Ok(json!({"verified":true,"id":map.id,"ticks":run.ticks,"hz":HZ}))
+    }
+
+    pub fn courses(&self, key: Option<&str>) -> Result<Value, Error> {
+        let mut stmt=self.db.prepare("SELECT c.id,c.title,g.name,c.ticks,c.guest IS ?1
+            FROM courses c JOIN guests g USING(guest) WHERE c.rules=?2 ORDER BY c.updated DESC,c.id DESC")?;
+        let rows=stmt.query_map(params![key,RULES],|r|Ok(json!({
+            "id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"creator":r.get::<_,String>(2)?,
+            "ticks":r.get::<_,u32>(3)?,"mine":r.get::<_,bool>(4)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"courses":rows,"hz":HZ}))
+    }
+
+    pub fn course(&self, id: &str) -> Result<Vec<u8>, Error> {
+        self.db
+            .query_row(
+                "SELECT map FROM courses WHERE id=? AND rules=?",
+                params![id, RULES],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error(StatusCode::NOT_FOUND, "Course unavailable"))
     }
 
     pub fn rank(&mut self, key: &str, run: Verified, data: &[u8]) -> Result<Value, Error> {
@@ -117,6 +162,44 @@ impl Boards {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn course_updates_belong_to_the_creator_not_the_display_name() {
+        let db = Boards::new(Connection::open_in_memory().unwrap()).unwrap();
+        for key in ["a", "b"] {
+            db.rename(key, "Skater").unwrap();
+        }
+        let mut map = SkateMap::default_map(0);
+        map.id = "custom-12".into();
+        let mut race = icebound::race::Race::new(&map);
+        for _ in 0..1700 {
+            race.tick(
+                &map,
+                icebound::race::Input::new([true, false, false, false], [0., 0.], false),
+            );
+        }
+        let check = |map: &SkateMap| icebound::race::verify_custom(map, race.recording().clone());
+        let run = check(&map).unwrap();
+        db.publish("a", &map, &run).unwrap();
+        map.name = "New title".into();
+        assert_eq!(
+            db.publish("b", &map, &run).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(db.courses(Some("b")).unwrap()["courses"][0]["mine"], false);
+        db.publish("a", &map, &run).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&db.course(&map.id).unwrap()).unwrap()["name"],
+            "New title"
+        );
+        map.name = " ".into();
+        assert!(check(&map).is_err());
+        map.name = "Ice".into();
+        map.cells[0].rotation = 1;
+        assert!(check(&map).is_err());
+        map.cells.pop();
+        assert!(check(&map).is_err());
+    }
     use icebound::{
         map::SkateMap,
         race::{Input, Race, verify},

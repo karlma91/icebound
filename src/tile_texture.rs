@@ -7,13 +7,34 @@ const SIZE: u16 = 384;
 const HALF: f32 = TRACK_WIDTH / TILE_SIZE * 0.5;
 thread_local! {
     static TILES: RefCell<HashMap<TileKind, (Texture2D, Option<Texture2D>)>> = RefCell::default();
+    static TURN_ICONS: RefCell<HashMap<TileKind, Texture2D>> = RefCell::default();
+}
+
+// Opening the picker shouldn't allocate every full-resolution racing texture.
+pub fn draw_turn_thumbnail(kind: TileKind, rect: Rect) {
+    TURN_ICONS.with(|cache| {
+        let mut icons = cache.borrow_mut();
+        let icon = icons
+            .entry(kind)
+            .or_insert_with(|| Texture2D::from_image(&generate(kind, 64)));
+        draw_texture_ex(
+            icon,
+            rect.x,
+            rect.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(rect.size()),
+                ..Default::default()
+            },
+        );
+    });
 }
 
 fn with_texture(kind: TileKind, raised: bool, draw: impl FnOnce(&Texture2D)) {
     TILES.with(|cache| {
         let mut textures = cache.borrow_mut();
         let (tile, deck) = textures.entry(kind).or_insert_with(|| {
-            let image = generate(kind);
+            let image = generate(kind, SIZE);
             let deck = (kind.heights().1 > 0.).then(|| {
                 let s = SIZE as f32;
                 Texture2D::from_image(&image.sub_image(Rect::new(
@@ -188,8 +209,8 @@ fn skate_marks(image: &mut Image, kind: TileKind) {
     }
 }
 
-fn generate(kind: TileKind) -> Image {
-    let mut image = Image::gen_image_color(SIZE, SIZE, WHITE);
+fn generate(kind: TileKind, size: u16) -> Image {
+    let mut image = Image::gen_image_color(size, size, WHITE);
     let accent = match kind {
         TileKind::Checkpoint => color_u8!(255, 177, 31, 255),
         TileKind::Finish => color_u8!(255, 58, 99, 255),
@@ -200,11 +221,11 @@ fn generate(kind: TileKind) -> Image {
     };
     let ink = color_u8!(10, 32, 65, 255);
     let blue = color_u8!(22, 80, 162, 255);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    for y in 0..size {
+        for x in 0..size {
             let grain = fleck(x.into(), y.into());
-            let u = (x as f32 + 0.5) / SIZE as f32;
-            let v = (y as f32 + 0.5) / SIZE as f32;
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
             let signed = kind.lane_offset(u, v);
             let d = signed.abs();
             let rim = HALF - d;
@@ -287,7 +308,7 @@ fn generate(kind: TileKind) -> Image {
             image.set_pixel(x.into(), y.into(), color);
         }
     }
-    if kind.is_track() {
+    if kind.is_track() && size == SIZE {
         skate_marks(&mut image, kind);
     }
     image

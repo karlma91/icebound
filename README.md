@@ -12,7 +12,11 @@ python3 web/build.py
 cargo run --release --locked --manifest-path server/Cargo.toml
 ```
 
-Open **http://127.0.0.1:8080/**, choose a guest name and select **Skate Online**. Campaign finishes automatically submit only the input recording. The server uses its own maps, physics and clock, checks the gates and finish, then returns your verified time and best rank. **Online Ranks** shows the top 100 for the selected course. **Watch** rebuilds the selected run alongside your local best if different. **Refresh** updates standings. Close the online board to access local times. Custom maps never submit. Choose **Local Only** to skip submissions in this tab.
+Open **http://127.0.0.1:8080/**, choose a guest name and select **Skate Online**. Campaign finishes automatically submit only the input recording. The server uses its own maps, physics and clock, checks the gates and finish, then returns your verified time and best rank. **Online Ranks** shows the top 100 for the selected course. **Watch** rebuilds the selected run alongside your local best if different. **Refresh** updates standings. Close the online board to access local times. Choose **Local Only** to skip submissions in this tab.
+
+**Community** lists public courses on this server. Anyone connected can play them. To publish, select **My Maps → New Map**, build your track, press **F5** and enter a name. Press **Tab** to skate it, collect all gates and cross the finish. Click **Publish Course → Verify & Publish**. If you finished before naming or saving the layout, return to the editor with **Tab** and save to bring up the same confirmation.
+
+Local saves stay private until you confirm. The server checks the submitted map and replays your inputs at 120 Hz, then saves the course, creator and verified time in SQLite. A changed layout requires a new finish. Only the original guest profile can replace that course using **Community → Edit** or the original local map. Clearing the guest cookie loses editing rights. The public version remains playable until a replacement passes verification. These times are separate from campaign standings.
 
 After verification, **World Rank** shows your saved best's position out of all ranked guests on this server for the course, including those outside the top 100. A slower finish also shows where that attempt would place without replacing your best.
 
@@ -90,7 +94,7 @@ After a campaign finish, click **Next Map** or press `Enter` to continue directl
 - Locked cards hide the course and its animated background. Select one to see the unlock requirement. Open courses show their route and best medal. The finish panel celebrates the medal earned on that attempt and announces newly unlocked courses.
 - Click `SKATE` or press `Enter` to start; `E` opens the selected map in the editor.
 
-`W` provides starting speed up to 50 km/h. Carve at the ideal radius or use boost pads to go faster. Holding `W` on a straight preserves that extra speed. Active movement locks immediately to the view/wish heading, so turning has no lateral drift. Changing mouse direction resets edge scrub immediately; only sustained extreme overshoot creates fast loss. Keep the white line in the green center of the carve meter. Left means too wide, right means too tight. Both ends fade through gold to red using the replay palette. Snow slows you down.
+`W` provides starting speed up to 50 km/h. Carve at the ideal radius or use boost pads to reach up to 1,000 km/h. Holding `W` on a straight preserves that extra speed. Active movement locks immediately to the view/wish heading, so turning has no lateral drift. Changing mouse direction resets edge scrub immediately; only sustained extreme overshoot creates fast loss. Keep the white line in the green center of the carve meter. Left means too wide, right means too tight. Both ends fade through gold to red using the replay palette. Snow slows you down.
 
 The ideal turn rate is 20% faster than the previous tuning at each skating speed, including the `Q` / `E` turn assists. Mouse sensitivity scales both axes independently of speed and window size. On desktop Linux the captured cursor is recentered before it reaches the window edge.
 
@@ -101,17 +105,18 @@ Every replay stays in a pannable, zoomable top-down heatmap until first-person p
 ## Map editor
 
 - Paint with the left mouse button and erase to snow with the right button.
-- Click **Turns** for four single-cell bends or a 2x2, 3x3, 4x4 or 5x5 sweep (60, 100, 140 or 180 m radius). Click **Straights** for 1, 2, 3 or 5 cells of road, boosts, ramps, bridges and jumps. `Esc` or right click dismisses the picker. Basic tile shortcuts `1`-`0` still work.
-- Multi-cell pieces preview at the pointer. Use `Q` / `E` to rotate the preview or `M` to mirror a sweep, then click once to stamp it. A red preview won't fit. Empty space inside a sweep is left untouched. Erase individual cells with right click.
+- Click **Turns** (`4`) and pick any ice square in the 2x2, 3x3, 4x4 or 5x5 diagrams to place just that section. The **Full** buttons place whole sweeps (60, 100, 140 or 180 m radius). The single 90-degree corner is also available with `3`.
+- Click **Straights** (`5`) for 1, 2, 3 or 5 cells of road, boosts, ramps, bridges and jumps. `Esc` or right click dismisses either picker.
+- Individual sweep sections and multi-cell pieces preview at the pointer. Use `Q` / `E` to rotate the preview or `M` to mirror a curve, then click once to stamp it. A red preview won't fit. Empty space inside a sweep is left untouched. Erase individual cells with right click.
 - **Start** and **Finish** stay on the main palette. Orange `!` markers flag missing requirements. Placing a start moves the previous start, leaving road behind. Rotate it to set the launch heading.
 - `T` selects an uphill ramp, `Y` a bridge, `U` a jump. For an overpass, place a bridge between two ramps, rotate both ramp arrows toward the deck, and align the deck road with the ramps. The road underneath runs perpendicular to the deck. Jump ramps launch in the arrow direction.
 - Use the visible `ROTATE LEFT` / `ROTATE RIGHT` buttons, or `Q` / `E`, to rotate the last hovered tile.
-- Mirror 90, 120, 140, and 160 degree turns left/right with `M`. Newly placed pieces automatically orient toward matching neighboring road ends.
+- The 90-degree corner auto-orients to neighboring road ends. Press `M` to mirror it after placement. Older bends remain playable in existing maps.
 - Use `WALL MODE` in the toolbar, or press `V`, then click near a grid edge to place a barrier; right click erases it.
 - Choose wall material with `F1`-`F4` or `Z`.
 - Use `[` and `]` to choose the next gate label. Labels are for identification only. Rotate a gate or finish with `Q` / `E` to set the crossing line.
 - Press `R` to select the next unused gate label.
-- Press `F5` or `Ctrl+S`, or click `SAVE`, to save the custom map.
+- Press `F5` or `Ctrl+S`, or click `SAVE`. Enter a name (1–32 characters, including a letter or digit) and press `Enter` to save locally. `Esc` cancels.
 - Press `F9` to reload it.
 - Press `Tab` or `Enter` to validate and skate the map.
 - Pan the large grid with middle-mouse drag or the arrow keys; use the wheel to zoom.
@@ -119,13 +124,13 @@ Every replay stays in a pannable, zoomable top-down heatmap until first-person p
 
 Built-in default maps are read-only. Choose `My Maps` and click `NEW MAP` or press `N` to create a blank editable custom course, or open a saved custom map.
 
-Maps need exactly one start and at least one finish. Roads and gates are optional, but every gate you place must be crossed to finish. Make sure each opening is reachable. Track pieces include snow, straight road, 90/120/140/160 degree left-or-right turns, boosts, start, gates, and finish. Each 40 m tile has a 20 m ice lane including its racing curbs. Snow outside the curbs slows you down, including on curves. Boosts, ramps, jumps, gate openings and both bridge levels follow the lane width. Angled pieces auto-orient to neighboring endpoints. Solid, glass, and neon walls are independent segments on grid edges rather than full tiles.
+Maps need exactly one start and at least one finish. Roads and gates are optional, but every gate you place must be crossed to finish. Make sure each opening is reachable. Each 40 m tile has a 20 m ice lane including its racing curbs. Snow outside the curbs slows you down, including on curves. Boosts, ramps, jumps, gate openings and both bridge levels follow the lane width. Solid, glass, and neon walls are independent segments on grid edges rather than full tiles.
 
 Editor grids, menu previews, replay maps, and 3D floors share procedural textures with ice grain, striped curbs, dashed center lines, boost chevrons, gate lines, and finish checks.
 
 ## Records and ghosts
 
-The braking update uses rules version 3 for ranked runs. Version 2 stadium ghosts still play locally, and medals and unlocks carry over. The eight fastest local runs per map are stored under `records/campaign-v2/` for campaign courses and `records/gates/` for custom maps. Legacy files directly under `records/` are left untouched. Press `1`-`8` in the in-race leaderboard to replay a run. Only current rules are accepted for ranking.
+The 1,000 km/h update uses rules version 4 for ranked runs. Version 2 and 3 stadium ghosts still play locally with their original physics, and medals and unlocks carry over. The eight fastest local runs per map are stored under `records/campaign-v2/` for campaign courses and `records/gates/` for custom maps. Legacy files directly under `records/` are left untouched. Press `1`-`8` in the in-race leaderboard to replay a run. Only current rules are accepted for ranking.
 
 New runs store **inputs**, not positions. The game re-simulates them at 120 ticks per second to rebuild the ghost, gate splits, camera and heatmap. Seeking uses these rebuilt frames. In both replay views the primary skater's W and S lights show the recorded keys; LEFT and RIGHT show the combined mouse and assisted turn rate in degrees per second. Opposite turn keys cancel each other. Respawns keep elapsed ticks and gates, and do not draw a path across the teleport.
 
@@ -140,7 +145,7 @@ target/release/icebound-verify replays/summit-01-latest.json
 target/release/icebound-verify < replays/summit-01-latest.json
 ```
 
-This build needs no window, audio or game files. Exit code 0 returns `{"verified":true,"result":{"rules":3,"map_id":"summit-01","ticks":1633,"hz":120,"seconds":13.608333587646484,"gates":1}}` for a straight W run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
+This build needs no window, audio or game files. Exit code 0 returns `{"verified":true,"result":{"rules":4,"map_id":"summit-01","ticks":1633,"hz":120,"seconds":13.608333587646484,"gates":1}}` for a straight W run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
 
 The JSON contains `rules`, `map_id`, a `layout` compatibility tag, pre-start `aim` and `inputs`. Each input is `[repeat_count, {"keys":[W,S,left,right],"look":[yaw,pitch],"respawn":false}]` with boolean keys. Angles are integer microradians; `aim` is relative to spawn, `look` is per tick after sensitivity but before assists. Pausing generates no ticks. Change the rules version whenever the physics or input format changes.
 

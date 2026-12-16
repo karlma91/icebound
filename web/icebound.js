@@ -126,7 +126,7 @@
     canvas.addEventListener("keydown", e => {
         enableSound();
         held.add(e.code);
-        if (e.code === "KeyS" && (e.metaKey || e.ctrlKey)) e.preventDefault();
+        if (e.code === "F5" || (e.code === "KeyS" && (e.metaKey || e.ctrlKey))) e.preventDefault();
         if (e.code === "F6") {
             e.preventDefault();
             if (!e.repeat) downloadReplay();
@@ -145,6 +145,18 @@
     });
 
     Object.assign(importObject.env, {
+        ice_custom(p,n,hash,size,finished) {
+            if (!window.iceRanked) return;
+            const raw = text(p,n), map = JSON.parse(raw);
+            const key = `validation/${map.id}`;
+            if (finished) save(key, latest.data);
+            const proof = files.get(key);
+            const recording = proof && JSON.parse(decoder.decode(proof));
+            const stored = files.get(`maps/${map.id}.json`);
+            const saved = stored && JSON.stringify(JSON.parse(decoder.decode(stored))) === JSON.stringify(map);
+            const matches = recording?.layout === text(hash,size) && recording?.map_id === map.id;
+            window.iceRanked.custom(map, saved && matches ? recording : null, finished);
+        },
         ice_submit() { window.iceRanked?.submit(latest.data); },
         ice_online(screen, course) {
             if (!window.iceRanked) return 0;

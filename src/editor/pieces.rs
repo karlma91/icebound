@@ -19,44 +19,31 @@ pub(super) enum Group {
     Straights,
 }
 
-impl Group {
-    pub fn choices(self) -> [Piece; 8] {
-        match self {
-            Self::Turns => [
-                Tile(Turn90),
-                Tile(Turn120),
-                Tile(Turn140),
-                Tile(Turn160),
-                Sweep(2),
-                Sweep(3),
-                Sweep(4),
-                Sweep(5),
-            ],
-            Self::Straights => [
-                Tile(Road),
-                Straight(2),
-                Straight(3),
-                Straight(5),
-                Tile(Boost),
-                Tile(Ramp),
-                Tile(Bridge),
-                Tile(Jump),
-            ],
-        }
-    }
-}
+pub(super) const STRAIGHTS: [Piece; 8] = [
+    Tile(Road),
+    Straight(2),
+    Straight(3),
+    Straight(5),
+    Tile(Boost),
+    Tile(Ramp),
+    Tile(Bridge),
+    Tile(Jump),
+];
 
 impl Piece {
     pub fn label(self) -> String {
         match self {
             Sweep(n) => format!("{n}x{n}  /  {} m", 40 * n as u16 - 20),
+            Tile(Arc { span, col, row }) => {
+                format!("{span}x{span}  /  Column {}  Row {}", col + 1, span - row)
+            }
             Straight(n) => format!("{n}x  /  {} m", 40 * n as u16),
             Tile(k) => k.short_label().to_owned(),
         }
     }
 
-    pub fn multi(self) -> bool {
-        !matches!(self, Tile(_))
+    pub fn has_preview(self) -> bool {
+        matches!(self, Sweep(_) | Straight(_) | Tile(Arc { .. }))
     }
 
     pub fn cells(
@@ -118,7 +105,9 @@ impl Piece {
         if !self.fits(map, x, z, rotation) {
             return Err("Piece extends outside the map");
         }
-        if let Tile(kind) = self {
+        if let Tile(kind) = self
+            && !self.has_preview()
+        {
             if kind == Start {
                 for cell in &mut map.cells {
                     if cell.kind == Start {
@@ -191,6 +180,29 @@ impl Piece {
 mod tests {
     use super::*;
     use crate::map::TILE_SIZE;
+
+    #[test]
+    fn individual_segments_rebuild_the_same_sweep_in_every_orientation() {
+        for span in 2..=5 {
+            for rotation in 0..4 {
+                for mirror in [false, true] {
+                    let mut full = SkateMap::blank(7, 7, "sweep");
+                    let mut parts = full.clone();
+                    let sweep = Sweep(span);
+                    sweep.place(&mut full, 1, 1, rotation, mirror, 0).unwrap();
+                    sweep.cells(rotation, mirror, |x, z, kind| {
+                        let piece = Tile(kind);
+                        assert!(piece.has_preview());
+                        assert!(piece.fits(&parts, 6, 6, rotation));
+                        piece
+                            .place(&mut parts, 1 + x, 1 + z, rotation, mirror, 0)
+                            .unwrap();
+                    });
+                    assert_eq!(parts.cells, full.cells);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sweep_radii_survive_rotation_flip_and_json() {

@@ -9,7 +9,7 @@ use crate::{
 };
 
 // Bump when the simulation or input encoding changes.
-pub const RULES: u16 = 3;
+pub const RULES: u16 = 4;
 pub const HZ: u32 = 120;
 pub const FIXED_DT: f32 = 1. / HZ as f32;
 const MAX_TICKS: u32 = 600 * HZ;
@@ -59,7 +59,7 @@ pub struct Recording {
 }
 
 // Compatibility tag, not a trust decision. Verification always constructs its own map.
-fn layout(map: &SkateMap) -> String {
+pub fn layout(map: &SkateMap) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     let mut feed = |byte: u8| hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
     (map.width as u64)
@@ -205,7 +205,7 @@ impl Race {
             },
             yaw_delta,
         };
-        let step = simulate_motion(player, map, movement, FIXED_DT, legacy);
+        let step = simulate_motion(player, map, movement, FIXED_DT, self.recording.rules);
         self.ticks += 1;
         let crossing =
             self.gates
@@ -231,7 +231,7 @@ impl Recording {
         limit: u32,
         mut observe: impl FnMut(&Race, bool),
     ) -> Result<Race, &'static str> {
-        if !matches!(self.rules, 2 | RULES) {
+        if !(2..=RULES).contains(&self.rules) {
             return Err("unsupported replay rules");
         }
         let mut race = Race::new(map);
@@ -351,10 +351,22 @@ pub fn verify(bytes: &[u8]) -> Result<Verified, &'static str> {
         .position(|spec| spec.id == recording.map_id)
         .ok_or("unknown campaign course")?;
     let map = SkateMap::default_map(index);
-    let race = recording.simulate(&map, MAX_TICKS, |_, _| {})?;
+    verify_on(&map, recording)
+}
+
+pub fn verify_custom(map: &SkateMap, recording: Recording) -> Result<Verified, &'static str> {
+    map.validate_public()?;
+    verify_on(map, recording)
+}
+
+fn verify_on(map: &SkateMap, recording: Recording) -> Result<Verified, &'static str> {
+    if recording.rules != RULES {
+        return Err("unsupported replay rules");
+    }
+    let race = recording.simulate(map, MAX_TICKS, |_, _| {})?;
     Ok(Verified {
         rules: RULES,
-        map_id: map.id,
+        map_id: map.id.clone(),
         layout: recording.layout,
         ticks: race.ticks,
         hz: HZ,

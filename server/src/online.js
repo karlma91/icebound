@@ -28,18 +28,40 @@
       #profile { width:min(440px,85vw) }
       #profile input { width:90% }
       #guestError { color:#ffc466 }
+      #rankbar button { white-space:nowrap }
+      #catalog { max-height:55vh; overflow:auto }
+      #catalog article { display:flex; gap:8px; align-items:center; padding:10px; background:#0e2438; margin:4px 0 }
+      #catalog span { flex:1; overflow-wrap:anywhere }
+      #catalog small { display:block; color:#a8c4d7; margin-top:6px }
+      #rankbar #publish { color:#40ffcb }
+      @media(max-width:900px) { #rankbar { font-size:12px } #rankbar button { padding:7px } }
     </style>
     <div id="rankbar" hidden>
       <button id="guest" title="Change guest name"></button>
       <span id="verdict" role="status"></span>
       <button id="scores">ONLINE RANKS</button>
+      <button id="browse">COMMUNITY</button>
+      <button id="publish" hidden>PUBLISH COURSE</button>
     </div>
+    <dialog id="community" class="ranked">
+      <div class="mint">COMMUNITY / VERIFIED COURSES</div>
+      <h2>Choose a course</h2>
+      <div id="catalog"></div>
+      <p id="catalogStatus" role="status"></p>
+      <footer><button id="back" class="primary">BACK</button><button id="reloadCourses">REFRESH</button></footer>
+    </dialog>
+    <dialog id="sharing" class="ranked">
+      <div class="mint">COURSE EDITOR / LOCAL SAVE</div>
+      <h2 id="courseName"></h2>
+      <p id="publishInfo" role="status"></p>
+      <footer><button id="confirmPublish" class="primary">VERIFY &amp; PUBLISH</button><button id="cancelPublish">BACK</button></footer>
+    </dialog>
     <dialog id="profile" class="ranked" aria-labelledby="profileTitle">
       <form id="signup">
         <div class="mint">ICEBOUND &nbsp;/&nbsp; VERIFIED TIME TRIAL</div>
         <h2 id="profileTitle">Choose a guest name</h2>
         <input id="nickname" aria-label="Guest name" placeholder="Your public name" maxlength="20" required autocomplete="off">
-        <p>Campaign runs are sent to this server for verification. Your name, best times and best replays will be visible to other players. Custom maps stay local.</p>
+        <p>Campaign runs are verified on this server. Your name, best times and best replays are public. Custom courses stay local unless you publish them.</p>
         <div id="guestError" role="alert"></div>
         <footer><button class="primary">SKATE ONLINE</button><button id="local" type="button">LOCAL ONLY</button></footer>
       </form>
@@ -53,6 +75,8 @@
     </dialog>`);
     const $ = id => document.getElementById(id);
     const bar = $("rankbar"), profile = $("profile"), board = $("standings");
+    const community = $("community"), sharing = $("sharing");
+    let publication, openCourse;
     let name, course, screen, watch, submission, retry, revision = 0;
     let starting = true;
     async function request(path, body) {
@@ -100,6 +124,81 @@
     $("closeBoard").onclick = () => board.close();
     $("scores").onclick = showBoard;
     $("refresh").onclick = showBoard;
+
+    community.onclose = () => { revision++; canvas.focus(); };
+    sharing.onclose = () => canvas.focus();
+    $("back").onclick = () => community.close();
+    $("cancelPublish").onclick = () => sharing.close();
+    $("browse").onclick = $("reloadCourses").onclick = browse;
+    async function browse() {
+        const current = ++revision;
+        if (!community.open) community.showModal();
+        const catalog = $("catalog"), status = $("catalogStatus");
+        catalog.replaceChildren();
+        status.textContent = "Loading courses...";
+        try {
+            const data = await request("courses");
+            if (revision !== current) return;
+            status.textContent = data.courses.length ? "Times are verified creator finishes." : "No courses yet. Save and finish one in My Maps.";
+            for (const entry of data.courses) {
+                const row = document.createElement("article");
+                const label = document.createElement("span"), detail = document.createElement("small");
+                label.textContent = entry.title;
+                detail.textContent = `${entry.creator}  /  ${format(entry.ticks,data.hz)}`;
+                label.append(detail);
+                row.append(label);
+                for (const edit of entry.mine && name ? [true,false] : [false]) {
+                    const button = document.createElement("button");
+                    button.textContent = edit ? "EDIT" : "PLAY";
+                    if (!edit) button.className = "primary";
+                    button.onclick = async () => {
+                        status.textContent = "Loading course...";
+                        try {
+                            const map = await request("courses/" + encodeURIComponent(entry.id));
+                            if (revision !== current) return;
+                            openCourse = new TextEncoder().encode(JSON.stringify({map,edit}));
+                            community.close();
+                        } catch (error) { status.textContent = error.message; }
+                    };
+                    row.append(button);
+                }
+                catalog.append(row);
+            }
+        } catch (error) { status.textContent = error.message; }
+    }
+
+    function custom(map, recording, finished) {
+        publication = recording ? {map, recording} : null;
+        $("publish").hidden = !publication || !name;
+        if (finished) {
+            $("verdict").textContent = !name ? "Local finish" : publication ? "Course complete" : "Tab to edit, then save to publish";
+        } else if (name) {
+            $("courseName").textContent = map.name;
+            showPublication();
+        }
+    }
+    function showPublication() {
+        if (publication) $("courseName").textContent = publication.map.name;
+        $("publishInfo").textContent = publication
+            ? "The server will replay your finish. If verified, everyone on this server can play your course and see your guest name. Publishing replaces your previous version."
+            : "Saved locally. Press Tab to skate this layout. Finish through all gates to unlock publishing.";
+        $("confirmPublish").hidden = !publication;
+        if (!sharing.open) sharing.showModal();
+    }
+    $("publish").onclick = showPublication;
+    $("confirmPublish").onclick = async () => {
+        const active = publication, button = $("confirmPublish");
+        button.disabled = true;
+        $("publishInfo").textContent = "Verifying your finish...";
+        try {
+            const result = await request("courses", JSON.stringify(active));
+            if (publication !== active) return;
+            $("publishInfo").textContent = `Published in Community / Verified ${format(result.ticks,result.hz)}`;
+            button.hidden = true;
+        } catch (error) {
+            if (publication === active) $("publishInfo").textContent = `Not published: ${error.message}`;
+        } finally { button.disabled = false; }
+    };
 
     function format(ticks,hz) {
         const ms = Math.round(ticks * 1000 / hz);
@@ -180,22 +279,29 @@
         if (screen !== next || course !== id) {
             screen = next;
             course = id;
-            bar.hidden = !screen || (!course && screen > 2);
-            bar.classList.toggle("finish",screen===3);
+            bar.hidden = !screen || (!course && screen > 2 && screen !== 5);
+            bar.classList.toggle("finish",screen===3 || screen===5);
+            $("browse").hidden = screen !== 1;
+            $("publish").hidden = screen !== 5 || !publication || !name;
             $("guest").hidden = screen > 2;
             $("scores").hidden = !course;
-            $("verdict").hidden = screen !== 3;
+            $("verdict").hidden = screen !== 3 && screen !== 5;
             if (screen === 0) $("verdict").textContent = "";
             if (course && name && (screen === 2 || screen === 4)) showBoard();
         }
-        again.hidden = !retry || !name;
-        if (board.open || profile.open) return -1;
+        again.hidden = !retry || !name || !course;
+        if (board.open || profile.open || community.open || sharing.open) return -1;
+        if (openCourse) {
+            const data = openCourse;
+            openCourse = null;
+            return data;
+        }
         if (!watch) return 0;
         const data = watch;
         watch = null;
         return data;
     }
-    window.iceRanked = {update, submit};
+    window.iceRanked = {update, submit, custom};
     async function init() {
         identify(null);
         try { identify((await request("guest")).name); }

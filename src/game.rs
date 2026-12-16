@@ -32,6 +32,25 @@ enum AppMode {
     Replay,
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn custom_event(map: &SkateMap, finished: bool) {
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn ice_custom(data: *const u8, len: usize, layout: *const u8, size: usize, finished: bool);
+    }
+    let layout = icebound::race::layout(map);
+    let data = serde_json::to_vec(map).expect("serializable course");
+    unsafe {
+        ice_custom(
+            data.as_ptr(),
+            data.len(),
+            layout.as_ptr(),
+            layout.len(),
+            finished,
+        )
+    }
+}
+
 pub struct Game {
     map: SkateMap,
     map_path: PathBuf,
@@ -214,7 +233,9 @@ impl Game {
             return;
         }
         if matches!(self.mode, AppMode::Play) && is_key_pressed(KeyCode::Tab) {
-            if matches!(self.current_choice, MapChoice::Saved(_)) {
+            if self.map.id.starts_with("community-") {
+                self.set_status("Community courses are read-only");
+            } else if matches!(self.current_choice, MapChoice::Saved(_)) {
                 self.mode = AppMode::Editor;
                 self.capture_cursor(false);
                 self.show_help = false;
@@ -266,6 +287,13 @@ impl Game {
             AppMode::Menu if self.menu.viewing_board() => 2,
             AppMode::Menu => 1,
             AppMode::Play if self.show_leaderboard => 4,
+            AppMode::Play
+                if self.race.finished()
+                    && self.map.id.starts_with("custom-")
+                    && !self.show_help =>
+            {
+                5
+            }
             AppMode::Play if self.race.finished() && !self.show_help => 3,
             _ => 0,
         };
@@ -273,12 +301,39 @@ impl Game {
         if len <= 0 {
             return len < 0;
         }
-        if course < 0 || screen == 0 || len as usize > icebound::race::MAX_BYTES + 1024 {
+        if screen == 0 || len as usize > icebound::race::MAX_BYTES + 1024 {
             self.set_status("Cannot open this online replay");
             return true;
         }
         let mut bytes = vec![0; len as usize];
         unsafe { ice_copy(bytes.as_mut_ptr(), bytes.len()) }
+        if screen == 1 {
+            #[derive(serde::Deserialize)]
+            struct OpenCourse {
+                map: SkateMap,
+                edit: bool,
+            }
+            let Ok(OpenCourse { mut map, edit }) = serde_json::from_slice(&bytes) else {
+                self.set_status("Invalid course response");
+                return true;
+            };
+            if let Err(reason) = map.validate_public() {
+                self.set_status(reason);
+                return true;
+            }
+            if !edit {
+                map.id = format!("community-{}-{}", map.id, icebound::race::layout(&map));
+            }
+            let path = PathBuf::from(format!("maps/{}.json", map.id));
+            self.install_map(map, path.clone(), MapChoice::Saved(path));
+            self.menu.just_unlocked = None;
+            self.mode = if edit { AppMode::Editor } else { AppMode::Play };
+            self.capture_cursor(!edit);
+            return true;
+        }
+        if course < 0 {
+            return true;
+        }
         let result = serde_json::from_slice::<Watch>(&bytes)
             .map_err(|_| "Invalid replay response")
             .and_then(|watch| {
@@ -645,6 +700,8 @@ impl Game {
                     fn ice_submit();
                 }
                 unsafe { ice_submit() }
+            } else if self.map.id.starts_with("custom-") {
+                custom_event(&self.map, true);
             }
         }
         self.capture_cursor(false);
@@ -1166,7 +1223,9 @@ pub fn print_help() {
     println!("  V / G / L / H  replay / ghost / leaderboard / help");
     println!("  Esc / F10      return to the map-selection menu");
     println!();
-    println!("Editor: 1-0 selects pieces, Q/E rotates, M flips turns L/R, V paints edge walls.");
+    println!(
+        "Editor: 3 selects a 90-degree turn, 4 opens turns, 5 opens straights, Q/E rotates, M flips, V paints walls."
+    );
 }
 
 #[cfg(test)]

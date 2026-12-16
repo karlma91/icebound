@@ -5,7 +5,7 @@ use crate::map::{PLAYER_RADIUS, SkateMap, TILE_SIZE, TileKind, tile_forward};
 const BASE_ACCELERATION: f32 = 24.0;
 const W_SPEED_LIMIT: f32 = 50.0 / 3.6; // 50 km/h in simulation units (m/s)
 const TURN_ACCELERATION: f32 = 10.0;
-const MAX_SPEED: f32 = 72.0;
+pub const MAX_SPEED: f32 = 1000. / 3.6;
 const MIN_SPEED_FOR_TURN_RATING: f32 = 3.0;
 const BOOST_SPEED: f32 = 8.0;
 const TURN_RESPONSE_SMOOTHING: f32 = 2.4;
@@ -116,7 +116,7 @@ pub fn simulate_player(
     input: MovementInput,
     delta: f32,
 ) -> StepResult {
-    simulate_motion(player, map, input, delta, false)
+    simulate_motion(player, map, input, delta, crate::race::RULES)
 }
 
 pub(crate) fn simulate_motion(
@@ -124,8 +124,9 @@ pub(crate) fn simulate_motion(
     map: &SkateMap,
     input: MovementInput,
     delta: f32,
-    legacy_reverse: bool,
+    rules: u16,
 ) -> StepResult {
+    let speed_limit = if rules < 4 { 72. } else { MAX_SPEED };
     let delta = delta.clamp(0.0, 1.0 / 20.0);
     if delta <= 0.0 {
         return StepResult::default();
@@ -142,7 +143,7 @@ pub(crate) fn simulate_motion(
     // Keep race math independent of the host's trigonometric library.
     let (sin, cos) = libm::sincosf(player.yaw);
     let forward = vec2(cos, sin);
-    let braking = input.forward < 0. && !legacy_reverse;
+    let braking = input.forward < 0. && rules != 2;
     let wish_direction = if braking {
         // Retain 10% per second, without redirecting momentum toward the camera.
         player.velocity *= libm::expf(-std::f32::consts::LN_10 * delta);
@@ -232,7 +233,7 @@ pub(crate) fn simulate_motion(
             let fast_turn_bonus = 0.7 + ratio.clamp(0.0, SHARP_TURN_START) * 0.6;
             raw_speed_gain = TURN_ACCELERATION * score * score * fast_turn_bonus;
             let direction = player.velocity.normalize_or_zero();
-            let remaining = (MAX_SPEED - player.velocity.length()).max(0.0);
+            let remaining = (speed_limit - player.velocity.length()).max(0.0);
             player.velocity += direction * (raw_speed_gain * delta).min(remaining);
         }
         let speed_gain = lerp(player.carve.speed_gain, raw_speed_gain, filter * 0.55);
@@ -263,8 +264,8 @@ pub(crate) fn simulate_motion(
 
     let drag_factor = 1.0 - (rolling_drag * delta);
     player.velocity *= drag_factor.max(0.0);
-    if player.velocity.length() > MAX_SPEED {
-        player.velocity = player.velocity.normalize() * MAX_SPEED;
+    if player.velocity.length() > speed_limit {
+        player.velocity = player.velocity.normalize() * speed_limit;
     }
 
     let mut result = StepResult::default();
@@ -284,7 +285,7 @@ pub(crate) fn simulate_motion(
             if !braking && player.last_boost_cell != Some((x, z)) && !player.velocity.is_nan() {
                 if player.velocity.length_squared() > 0.01 {
                     let forward = player.velocity.normalize();
-                    let added = (MAX_SPEED - player.velocity.length()).min(BOOST_SPEED);
+                    let added = (speed_limit - player.velocity.length()).min(BOOST_SPEED);
                     player.velocity += forward * added;
                 } else {
                     player.velocity = forward * BOOST_SPEED;

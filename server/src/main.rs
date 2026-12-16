@@ -9,7 +9,10 @@ use axum::{
     routing::{get, post},
 };
 use boards::Boards;
-use icebound::race::{MAX_BYTES, verify};
+use icebound::{
+    map::SkateMap,
+    race::{MAX_BYTES, Recording, verify, verify_custom},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -116,7 +119,11 @@ async fn join(
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({"name":name}))).into_response())
 }
 
-async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>, Error> {
+async fn upload(
+    app: &App,
+    request: Request,
+    limit: usize,
+) -> Result<(String, Bytes, tokio::sync::OwnedSemaphorePermit), Error> {
     if request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -151,7 +158,7 @@ async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>,
     })?;
     let bytes = tokio::time::timeout(
         Duration::from_secs(20),
-        to_bytes(request.into_body(), MAX_BYTES),
+        to_bytes(request.into_body(), limit),
     )
     .await
     .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "Upload timed out"))?
@@ -161,6 +168,11 @@ async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>,
             "Recording too large or incomplete",
         )
     })?;
+    Ok((key, bytes, permit))
+}
+
+async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>, Error> {
+    let (key, bytes, permit) = upload(&app, request, MAX_BYTES).await?;
     let (verified, bytes) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         verify(&bytes).map(|result| (result, bytes))
@@ -171,6 +183,49 @@ async fn submit(State(app): State<App>, request: Request) -> Result<Json<Value>,
     app.query(move |db| db.rank(&key, verified, &bytes))
         .await
         .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    map: SkateMap,
+    recording: Recording,
+}
+
+async fn publish(State(app): State<App>, request: Request) -> Result<Json<Value>, Error> {
+    let (key, bytes, permit) = upload(&app, request, MAX_BYTES + 3 * 1024 * 1024).await?;
+    let (map, run) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Publication { map, recording } = serde_json::from_slice(&bytes).map_err(|_| {
+            Error(
+                StatusCode::BAD_REQUEST,
+                "Expected a map and finish recording",
+            )
+        })?;
+        let run = verify_custom(&map, recording)
+            .map_err(|reason| Error(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
+        Ok::<_, Error>((map, run))
+    })
+    .await
+    .map_err(internal)??;
+    app.query(move |db| db.publish(&key, &map, &run))
+        .await
+        .map(Json)
+}
+
+async fn courses(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, Error> {
+    let key = guest(&headers);
+    app.query(move |db| db.courses(key.as_deref()))
+        .await
+        .map(Json)
+}
+
+async fn course(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, Error> {
+    let data = app.query(move |db| db.course(&id)).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], data))
 }
 
 async fn board(
@@ -199,6 +254,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut router = Router::new()
         .route("/api/guest", get(profile).post(join))
         .route("/api/runs", post(submit))
+        .route("/api/courses", get(courses).post(publish))
+        .route("/api/courses/{id}", get(course))
         .route("/api/boards/{course}", get(board))
         .route("/api/replays/{id}", get(replay))
         .layer(DefaultBodyLimit::max(1024));
