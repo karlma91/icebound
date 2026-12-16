@@ -246,7 +246,9 @@ async fn replay(State(app): State<App>, Path(id): Path<i64>) -> Result<impl Into
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/web");
+    let root = env::var_os("ICEBOUND_WEB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/web"));
     let html = fs::read_to_string(root.join("index.html"))?.replace(
         "<script src=\"icebound.js\">",
         "<script src=\"online.js\"></script>\n<script src=\"icebound.js\">",
@@ -302,7 +304,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = env::var("ICEBOUND_PORT")
         .unwrap_or_else(|_| "8080".into())
         .parse::<u16>()?;
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let host = match env::var("ICEBOUND_HOST") {
+        Ok(host) => host.parse::<std::net::IpAddr>()?,
+        Err(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+    };
+    let socket = tokio::net::TcpListener::bind((host, port)).await?;
     println!("Icebound running at http://{}/", socket.local_addr()?);
     axum::serve(socket, app).await?;
     Ok(())

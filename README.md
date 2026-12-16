@@ -22,7 +22,7 @@ After verification, **World Rank** shows your saved best's position out of all r
 
 Each browser profile keeps a guest cookie. Renaming updates the displayed name, not the guest's times. Clearing cookies loses access to the guest. Names are not unique; this is not an account system. Best times and replay inputs are public to users of this server. Only faster times replace a best, and earlier submissions win ties. Scores are grouped by course, layout and rules version. Verification proves reproducibility, not human authorship or ownership of inputs.
 
-The server listens only on loopback. To test with two players use separate browser profiles. `ICEBOUND_PORT` changes the port; `ICEBOUND_DB` changes the SQLite path (default `icebound.sqlite3` in the working directory). Keep this file private and back it up with the server stopped. The browser's saved progression stays separate. Stop with Ctrl+C in the launching terminal. Rebuild the web client and restart the server together after physics changes.
+The server listens only on loopback by default. Set `ICEBOUND_HOST` (for example `0.0.0.0`) to accept other machines; traffic is plain HTTP, so only do this on a trusted network. To test with two players use separate browser profiles. `ICEBOUND_PORT` changes the port; `ICEBOUND_DB` changes the SQLite path (default `icebound.sqlite3` in the working directory); `ICEBOUND_WEB` changes the web client directory (default `target/web`). Keep this file private and back it up with the server stopped. The browser's saved progression stays separate. Stop with Ctrl+C in the launching terminal. Rebuild the web client and restart the server together after physics changes.
 
 ## Play in a browser without rankings
 
