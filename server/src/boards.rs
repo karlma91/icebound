@@ -192,15 +192,14 @@ mod tests {
         let mut map = SkateMap::default_map(0);
         map.id = "custom-12".into();
         let mut race = icebound::race::Race::new(&map);
-        for _ in 0..4800 {
-            race.tick(
-                &map,
-                icebound::race::Input::new([true, false, false, false], [0., 0.], false),
-            );
+        let mut driver = Driver::for_map(&map);
+        for _ in 0..40_000 {
+            race.tick(&map, driver.input(&race, false));
             if race.finished() {
                 break;
             }
         }
+        assert!(race.finished());
         let check = |map: &SkateMap| icebound::race::verify_custom(map, race.recording().clone());
         let run = check(&map).unwrap();
         db.publish("a", &map, &run).unwrap();
@@ -227,18 +226,103 @@ mod tests {
         map::SkateMap,
         race::{Input, Race, verify},
     };
+    /// The client tests' lane-following driver: steers along the map's own
+    /// route centers with ideal-rate carve assists — a W-only bot cannot
+    /// finish the racetrack courses.
+    struct Driver {
+        centers: Vec<(f32, f32)>,
+        progress: usize,
+        resync: bool,
+    }
+
+    impl Driver {
+        fn with_centers(centers: Vec<(f32, f32)>) -> Self {
+            assert!(centers.len() >= 2, "driver needs a centerline");
+            Self {
+                centers,
+                progress: 0,
+                resync: false,
+            }
+        }
+
+        fn for_map(map: &SkateMap) -> Self {
+            Self::with_centers(
+                map.route_centers()
+                    .into_iter()
+                    .map(|c| (c.x, c.y))
+                    .collect(),
+            )
+        }
+
+        fn input(&mut self, race: &Race, reset: bool) -> Input {
+            let pos = race.player.position;
+            let speed = race.player.speed();
+            let last = self.centers.len() - 1;
+            if self.resync {
+                self.resync = false;
+                self.progress = self.nearest(pos.x, pos.z, 0, last);
+            } else {
+                // Only snap to a node once the kart is truly near it; a far
+                // node would make the aim cut diagonally across the map.
+                let cand = self.nearest(
+                    pos.x,
+                    pos.z,
+                    self.progress.saturating_sub(4),
+                    (self.progress + 12).min(last),
+                );
+                let (cx, cz) = self.centers[cand];
+                if (cx - pos.x).powi(2) + (cz - pos.z).powi(2) < 25.0 * 25.0
+                    || cand <= self.progress
+                {
+                    self.progress = cand;
+                }
+            }
+            // Aim at the first node ahead of the kart, extended by the
+            // lookahead.
+            let mut aim = (self.progress + 1).min(last);
+            let (ax, az) = self.centers[self.progress];
+            let (bx, bz) = self.centers[aim];
+            let mut acc = (bx - ax).hypot(bz - az);
+            let want = (speed * 0.5 + 20.0).min(120.0);
+            while aim < last && acc < want {
+                aim += 1;
+                let (ax, az) = self.centers[aim - 1];
+                let (bx, bz) = self.centers[aim];
+                acc += (bx - ax).hypot(bz - az);
+            }
+            let (tx, tz) = self.centers[aim];
+            let desired = (tz - pos.z).atan2(tx - pos.x);
+            let err = (desired - race.player.yaw + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            let brake = speed > 45.0 && err.abs() > 0.45;
+            let look = ((err * 0.4).clamp(-0.02, 0.02) / 0.002).round() * 0.002;
+            if reset {
+                self.resync = true;
+            }
+            Input::new([!brake, brake, err < -0.06, err > 0.06], [look, 0.], reset)
+        }
+
+        fn nearest(&self, x: f32, z: f32, lo: usize, hi: usize) -> usize {
+            let mut best = lo;
+            let mut bd = f32::MAX;
+            for i in lo..=hi {
+                let (cx, cz) = self.centers[i];
+                let d = (cx - x).powi(2) + (cz - z).powi(2);
+                if d < bd {
+                    bd = d;
+                    best = i;
+                }
+            }
+            best
+        }
+    }
     fn finish(delay: usize) -> Vec<u8> {
         let map = SkateMap::default_map(0);
         let mut race = Race::new(&map);
-        for tick in 0..4800 {
-            race.tick(
-                &map,
-                Input::new(
-                    [true, false, false, false],
-                    [0., 0.],
-                    delay > 0 && delay == tick,
-                ),
-            );
+        let mut driver = Driver::for_map(&map);
+        for tick in 0..40_000 {
+            race.tick(&map, driver.input(&race, delay > 0 && delay == tick));
             if race.finished() {
                 return serde_json::to_vec(race.recording()).unwrap();
             }
@@ -285,12 +369,14 @@ mod tests {
         map.id = "custom-77".into();
         let finish = |map: &SkateMap| {
             let mut race = icebound::race::Race::new(map);
-            while !race.finished() {
-                race.tick(
-                    map,
-                    icebound::race::Input::new([true, false, false, false], [0., 0.], false),
-                );
+            let mut driver = Driver::for_map(map);
+            for _ in 0..40_000 {
+                race.tick(map, driver.input(&race, false));
+                if race.finished() {
+                    break;
+                }
             }
+            assert!(race.finished());
             race.recording().clone()
         };
         let proof = icebound::race::verify_custom(&map, finish(&map)).unwrap();

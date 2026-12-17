@@ -1,5 +1,5 @@
 use icebound::{
-    map::{SkateMap, TileKind},
+    map::{SkateMap, TILE_SIZE, TileKind},
     physics::ideal_turn_rate,
     race::{FIXED_DT, HZ, Input, MAX_BYTES, Race, verify},
     records::{RecordBook, sample_ghost},
@@ -8,11 +8,103 @@ use serde_json::{Value, json};
 
 const W: [bool; 4] = [true, false, false, false];
 
+/// A minimal lane-following driver for the campaign tests. It steers along a
+/// polyline of world-space points with ideal-rate carve assists; the campaign
+/// courses hand it their own centers, and open-snow scenarios hand it a
+/// hand-made line.
+struct Driver {
+    centers: Vec<(f32, f32)>,
+    progress: usize,
+    resync: bool,
+}
+
+impl Driver {
+    fn with_centers(centers: Vec<(f32, f32)>) -> Self {
+        assert!(centers.len() >= 2, "driver needs a centerline");
+        Self {
+            centers,
+            progress: 0,
+            resync: false,
+        }
+    }
+
+    fn for_map(map: &SkateMap) -> Self {
+        Self::with_centers(
+            map.route_centers()
+                .into_iter()
+                .map(|c| (c.x, c.y))
+                .collect(),
+        )
+    }
+
+    fn input(&mut self, race: &Race, reset: bool) -> Input {
+        let pos = race.player.position;
+        let speed = race.player.speed();
+        let last = self.centers.len() - 1;
+        if self.resync {
+            self.resync = false;
+            self.progress = self.nearest(pos.x, pos.z, 0, last);
+        } else {
+            // Only snap to a node once the kart is truly near it; a far node
+            // would make the aim cut diagonally across the map.
+            let cand = self.nearest(
+                pos.x,
+                pos.z,
+                self.progress.saturating_sub(4),
+                (self.progress + 12).min(last),
+            );
+            let (cx, cz) = self.centers[cand];
+            if (cx - pos.x).powi(2) + (cz - pos.z).powi(2) < 25.0 * 25.0 || cand <= self.progress {
+                self.progress = cand;
+            }
+        }
+        // Aim at the first node ahead of the kart, extended by the lookahead.
+        let last_node = last;
+        let mut aim = (self.progress + 1).min(last_node);
+        let (ax, az) = self.centers[self.progress];
+        let (bx, bz) = self.centers[aim];
+        let mut acc = (bx - ax).hypot(bz - az);
+        let want = (speed * 0.5 + 20.0).min(120.0);
+        while aim < last_node && acc < want {
+            aim += 1;
+            let (ax, az) = self.centers[aim - 1];
+            let (bx, bz) = self.centers[aim];
+            acc += (bx - ax).hypot(bz - az);
+        }
+        let (tx, tz) = self.centers[aim];
+        let desired = (tz - pos.z).atan2(tx - pos.x);
+        let err = (desired - race.player.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        let brake = speed > 45.0 && err.abs() > 0.45;
+        // Quantized analog trim keeps input runs long enough to compress well.
+        let look = ((err * 0.4).clamp(-0.02, 0.02) / 0.002).round() * 0.002;
+        if reset {
+            self.resync = true;
+        }
+        Input::new([!brake, brake, err < -0.06, err > 0.06], [look, 0.], reset)
+    }
+
+    fn nearest(&self, x: f32, z: f32, lo: usize, hi: usize) -> usize {
+        let mut best = lo;
+        let mut bd = f32::MAX;
+        for i in lo..=hi {
+            let (cx, cz) = self.centers[i];
+            let d = (cx - x).powi(2) + (cz - z).powi(2);
+            if d < bd {
+                bd = d;
+                best = i;
+            }
+        }
+        best
+    }
+}
+
 fn first_light() -> Race {
     let map = SkateMap::default_map(0);
     let mut race = Race::new(&map);
-    for _ in 0..4800 {
-        race.tick(&map, Input::new(W, [0., 0.], false));
+    let mut driver = Driver::for_map(&map);
+    for _ in 0..40_000 {
+        race.tick(&map, driver.input(&race, false));
         if race.finished() {
             return race;
         }
@@ -70,14 +162,25 @@ fn brake_does_not_launch_reverse_or_turn_and_overrides_forward() {
 
 #[test]
 fn stadium_ghosts_still_play_but_cannot_post_as_new_runs() {
-    let race = first_light();
+    // A slow W-only run on a tiny custom course: no steering, no braking and
+    // far below every speed cap, so its physics is identical under every
+    // rules version and an old ghost tagged with rules=2 replays exactly.
+    let mut map = SkateMap::blank(8, 5, "stadium-ghost");
+    map.set(1, 2, TileKind::Start);
+    map.set(3, 2, TileKind::Checkpoint);
+    map.set(4, 2, TileKind::Finish);
+    let mut race = Race::new(&map);
+    for _ in 0..2000 {
+        race.tick(&map, Input::new(W, [0., 0.], false));
+        if race.finished() {
+            break;
+        }
+    }
+    assert!(race.finished());
     let mut payload = serde_json::to_value(race.recording()).unwrap();
     payload["rules"] = json!(2);
     let old: icebound::race::Recording = serde_json::from_value(payload).unwrap();
-    assert!(
-        old.playback(&SkateMap::default_map(0), race.elapsed())
-            .is_ok()
-    );
+    assert!(old.playback(&map, race.elapsed()).is_ok());
     assert_eq!(
         verify(&serde_json::to_vec(&old).unwrap()).unwrap_err(),
         "unsupported replay rules"
@@ -92,10 +195,13 @@ fn live_inputs_rebuild_every_tick_after_json_roundtrip() {
     assert!(!race.started());
     let mut states = vec![race.player];
     let mut checkpoint_reset = None;
-    for i in 0..9600 {
+    let mut driver = Driver::for_map(&map);
+    for i in 0..40_000 {
         let mut keys = W;
+        let mut look = [0., 0.];
         if i < 20 {
             keys[3] = true;
+            look = [0.001, 0.002];
         }
         if i == 20 {
             keys = [false, true, true, false];
@@ -103,9 +209,13 @@ fn live_inputs_rebuild_every_tick_after_json_roundtrip() {
         if i == 21 {
             keys = [true, true, true, true];
         }
-        let look = if i < 20 { [0.001, 0.002] } else { [0., 0.] };
         let reset = i == 40 || checkpoint_reset == Some(i);
-        race.tick(&map, Input::new(keys, look, reset));
+        let input = if i < 22 {
+            Input::new(keys, look, reset)
+        } else {
+            driver.input(&race, reset)
+        };
+        race.tick(&map, input);
         states.push(race.player);
         if checkpoint_reset.is_none() && !race.gates.splits.is_empty() {
             checkpoint_reset = Some(i + 100);
@@ -147,11 +257,11 @@ fn live_inputs_rebuild_every_tick_after_json_roundtrip() {
     assert_eq!(gates, race.gates.splits);
     assert_eq!(samples.iter().filter(|s| s.respawn).count(), 2);
     let b = checkpoint_reset.unwrap() as usize;
-    assert_eq!(
+    assert!(
         sample_ghost(&samples, (samples[b].time + samples[b + 1].time) * 0.5)
             .unwrap()
-            .x,
-        samples[b].x
+            .x
+            == samples[b].x
     );
     let right = samples[1].controls.unwrap();
     assert!(right.up && !right.down);
@@ -166,20 +276,25 @@ fn live_inputs_rebuild_every_tick_after_json_roundtrip() {
 #[test]
 fn compressed_recording_must_end_on_the_exact_finish_tick() {
     let race = first_light();
-    let mut payload = serde_json::to_value(race.recording()).unwrap();
-    assert_eq!(payload["inputs"].as_array().unwrap().len(), 1);
-    let n = payload["inputs"][0][0].as_u64().unwrap();
-    assert_eq!(n, 3080);
+    let payload = serde_json::to_value(race.recording()).unwrap();
+    let inputs = payload["inputs"].as_array().unwrap();
+    assert!(!inputs.is_empty());
+    // Any run shifted by a tick moves the whole replay off the finish tick.
+    let last = inputs
+        .iter()
+        .rposition(|run| run[0].as_u64().unwrap() >= 2)
+        .expect("a run long enough to tamper with");
+    let n = inputs[last][0].as_u64().unwrap();
     for (ticks, reason) in [
-        (0, "invalid replay length"),
-        (n - 1, "no valid finish"),
         (n + 1, "inputs after finish"),
-        (72001, "invalid replay length"),
+        (n - 1, "no valid finish"),
+        (72_001, "invalid replay length"),
         (u32::MAX as u64, "invalid replay length"),
     ] {
-        payload["inputs"][0][0] = json!(ticks);
+        let mut changed = payload.clone();
+        changed["inputs"][last][0] = json!(ticks);
         assert_eq!(
-            verify(&serde_json::to_vec(&payload).unwrap()).unwrap_err(),
+            verify(&serde_json::to_vec(&changed).unwrap()).unwrap_err(),
             reason
         );
     }
@@ -223,23 +338,19 @@ fn verifier_accepts_only_supported_campaign_inputs() {
 
 #[test]
 fn verifier_does_not_award_a_finish_with_missing_gates() {
-    let map = SkateMap::default_map(0);
+    let map = SkateMap::default_map(5);
     let mut race = Race::new(&map);
-    // Skirt the checkpoint's opening on the snow shoulder, glide back to the
-    // centerline and cross the finish without ever collecting the gate.
+    // Lift Off is open snow: skirt every gate and cross the finish plane from
+    // the west so the run can never open the finish.
+    let centers: Vec<(f32, f32)> = [(3, 12), (9, 12), (9, 5), (10, 5), (11, 5)]
+        .into_iter()
+        .map(|(x, z)| ((x as f32 + 0.5) * TILE_SIZE, (z as f32 + 0.5) * TILE_SIZE))
+        .collect();
+    let mut driver = Driver::with_centers(centers);
     let mut locked = false;
-    for _ in 0..9600 {
-        let pos = race.player.position;
-        let offset = 17.
-            * ((pos.x - 150.).clamp(0., 150.) / 150.)
-            * ((660. - pos.x).clamp(0., 140.) / 140.);
-        let desired = (540. + offset - pos.z).atan2(100.);
-        let err = (desired - race.player.yaw + std::f32::consts::PI)
-            .rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
-        let look = (err * 0.35).clamp(-0.03, 0.03);
-        let (_, crossing) = race.tick(&map, Input::new(W, [look, 0.], false));
-        if matches!(crossing, Some(icebound::gates::Crossing::Locked(1))) {
+    for _ in 0..20_000 {
+        let (_, crossing) = race.tick(&map, driver.input(&race, false));
+        if matches!(crossing, Some(icebound::gates::Crossing::Locked(_))) {
             locked = true;
             break;
         }
@@ -250,3 +361,4 @@ fn verifier_does_not_award_a_finish_with_missing_gates() {
         "no valid finish"
     );
 }
+

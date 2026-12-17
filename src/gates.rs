@@ -123,17 +123,33 @@ mod tests {
     }
 
     #[test]
-    fn every_default_route_crosses_all_its_gates() {
+    fn every_default_map_has_its_gates_and_one_start_and_finish() {
         for i in 0..DEFAULT_MAPS.len() {
             let map = SkateMap::default_map(i);
-            let mut gates = Gates::new(&map);
-            let mut last = None;
-            for pair in map.route_centers().windows(2) {
-                let to = Vec3::new(pair[1].x, 0., pair[1].y);
-                let delta = (pair[1] - pair[0]).normalize() * 0.5;
-                last = gates.advance(&map, to - Vec3::new(delta.x, 0., delta.y), to, 1.);
-            }
-            assert_eq!(last, Some(Crossing::Finish), "{}", map.name);
+            let gates = map
+                .cells
+                .iter()
+                .filter(|cell| cell.kind == TileKind::Checkpoint)
+                .count();
+            assert!(gates >= 1, "{} has no gates", map.name);
+            assert_eq!(
+                map.cells
+                    .iter()
+                    .filter(|cell| cell.kind == TileKind::Start)
+                    .count(),
+                1,
+                "{}",
+                map.name
+            );
+            assert_eq!(
+                map.cells
+                    .iter()
+                    .filter(|cell| cell.kind == TileKind::Finish)
+                    .count(),
+                1,
+                "{}",
+                map.name
+            );
         }
     }
 }

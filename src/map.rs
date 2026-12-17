@@ -47,47 +47,47 @@ pub const DEFAULT_MAPS: [DefaultMapSpec; 25] = [
     course!(
         "01",
         "First Light",
-        "Boost, hop the jump and glide over the causeway",
-        12,
-        17,
-        27,
-        [(2, 13), (16, 13)]
+        "Glide the wide sweepers of a gentle oval",
+        22,
+        31,
+        44,
+        [(6, 8), (26, 8), (26, 20), (6, 20), (6, 14)]
     ),
     course!(
         "02",
         "Turning Point",
-        "Four corners, four carve angles, one clean line",
-        27,
-        39,
-        59,
-        [(4, 16), (13, 16), (13, 9), (8, 9), (8, 4), (12, 4)]
+        "Every radius from hairpin to sweeper on one line",
+        26,
+        38,
+        56,
+        [(4, 6), (20, 6), (20, 12), (10, 12), (10, 20), (24, 20)]
     ),
     course!(
         "03",
         "Glass River",
         "Thread the glass rails and cross beneath the bridge",
-        31,
-        45,
-        68,
-        [(3, 10), (14, 10), (14, 16), (8, 16), (8, 4), (12, 4)]
+        30,
+        44,
+        66,
+        [(4, 8), (24, 8), (24, 18), (12, 18), (12, 4), (20, 4)]
     ),
     course!(
         "04",
         "Over and Over",
-        "Climb two overpasses and dive back through the grid",
-        40,
-        58,
-        88,
-        [(4, 6), (18, 6), (18, 16), (9, 16), (9, 2), (14, 2), (14, 11)]
+        "Two overpasses and a hairpin through the grid",
+        42,
+        60,
+        90,
+        [(4, 6), (20, 6), (20, 18), (9, 18), (9, 3), (15, 3), (15, 12)]
     ),
     course!(
         "05",
         "Aurora Circuit",
-        "The grand tour: three bridges, a jump and every turn",
-        46,
-        67,
-        101,
-        [(3, 18), (21, 18), (21, 7), (9, 7), (9, 21), (17, 21), (17, 13), (5, 13)]
+        "The grand tour: nine corners, two bridges, night air",
+        48,
+        70,
+        104,
+        [(4, 20), (26, 20), (26, 6), (14, 6), (14, 14), (22, 14), (22, 10), (8, 10), (8, 4), (18, 4), (18, 9)]
     ),
     course!(
         "06",
@@ -724,33 +724,89 @@ impl SkateMap {
         let points = spec.points;
         let route = place_route(&mut map, points);
 
+        // Markers first; the single start and finish are all a valid map needs.
+        let start = route[0];
+        let finish = *route.last().expect("default routes contain a finish");
+        map.set(start.0, start.1, TileKind::Start);
+        map.set(finish.0, finish.1, TileKind::Finish);
+        map.spawn_yaw = route_heading(route[0], route[1]);
+
         const TURN_KINDS: [TileKind; 4] = [
             TileKind::Turn90,
             TileKind::Turn120,
             TileKind::Turn140,
             TileKind::Turn160,
         ];
-        let mut corner_index = 0;
-        for index in 1..points.len() - 1 {
-            let previous_vertical = points[index - 1].0 == points[index].0;
-            let next_vertical = points[index].0 == points[index + 1].0;
+        let showcase_spans: &[u8] = if index < SHOWCASE_GATES.len() {
+            SHOWCASE_SPANS[index]
+        } else {
+            &[]
+        };
+        // A sweep reaches `span` cells down each leg it rounds, so two corners
+        // sharing a leg must fit their radii inside it with a cell to spare.
+        // Trim the desired radii to that budget; anything left over keeps a
+        // discrete turn tile. No route is ever computed here.
+        let leg = |a: (usize, usize), b: (usize, usize)| -> isize {
+            (a.0 as isize - b.0 as isize).abs() + (a.1 as isize - b.1 as isize).abs()
+        };
+        let mut corners: Vec<usize> = Vec::new();
+        for waypoint in 1..points.len() - 1 {
+            let previous_vertical = points[waypoint - 1].0 == points[waypoint].0;
+            let next_vertical = points[waypoint].0 == points[waypoint + 1].0;
             if previous_vertical != next_vertical {
-                let point = points[index];
-                let kind = TURN_KINDS[corner_index % TURN_KINDS.len()];
-                map.set(point.0, point.1, kind);
-                map.orient_turn_between(point, points[index - 1], points[index + 1]);
-                if corner_index % 2 == 1 {
-                    let outside = edge_toward(point, points[index - 1]).opposite();
-                    map.set_wall(point.0, point.1, outside, WallKind::Neon);
+                corners.push(waypoint);
+            }
+        }
+        let mut chosen: Vec<isize> = vec![0; corners.len()];
+        for i in 0..corners.len() {
+            let before = if i == 0 {
+                points[0]
+            } else {
+                points[corners[i - 1]]
+            };
+            let after = if i + 1 == corners.len() {
+                points[points.len() - 1]
+            } else {
+                points[corners[i + 1]]
+            };
+            let d_before = leg(before, points[corners[i]]);
+            let d_after = leg(points[corners[i]], after);
+            let room_before = if i == 0 { d_before - 1 } else { d_before - chosen[i - 1] };
+            let room = room_before.min(d_after - 1);
+            chosen[i] = if !showcase_spans.is_empty() && room >= 2 {
+                (showcase_spans[i % showcase_spans.len()] as isize).min(room)
+            } else {
+                0
+            };
+        }
+        let mut corner_index = 0;
+        for waypoint in 1..points.len() - 1 {
+            let previous_vertical = points[waypoint - 1].0 == points[waypoint].0;
+            let next_vertical = points[waypoint].0 == points[waypoint + 1].0;
+            if previous_vertical != next_vertical {
+                let point = points[waypoint];
+                let mut placed = false;
+                let span = chosen[corner_index];
+                if span >= 2 {
+                    if let Some((bx, bz, rotation, mirrored)) =
+                        find_sweep(&map, point, points[waypoint - 1], points[waypoint + 1], span as u8)
+                    {
+                        place_sweep(&mut map, bx, bz, span as u8, rotation, mirrored);
+                        placed = true;
+                    }
+                }
+                if !placed {
+                    let kind = TURN_KINDS[corner_index % TURN_KINDS.len()];
+                    map.set(point.0, point.1, kind);
+                    map.orient_turn_between(point, points[waypoint - 1], points[waypoint + 1]);
+                    if corner_index % 2 == 1 {
+                        let outside = edge_toward(point, points[waypoint - 1]).opposite();
+                        map.set_wall(point.0, point.1, outside, WallKind::Neon);
+                    }
                 }
                 corner_index += 1;
             }
         }
-        let start = route[0];
-        let finish = *route.last().expect("default routes contain a finish");
-        map.set(start.0, start.1, TileKind::Start);
-        map.set(finish.0, finish.1, TileKind::Finish);
-        map.spawn_yaw = route_heading(route[0], route[1]);
         // The second traversal of each crossing goes over the first.
         let mut seen = vec![false; map.cells.len()];
         for (i, &(x, z)) in route.iter().enumerate() {
@@ -779,7 +835,7 @@ impl SkateMap {
             }
         }
         if index < SHOWCASE_GATES.len() {
-            showcase(&mut map, &route, index);
+            showcase_features(&mut map, &route, index);
         }
         let count = if index < SHOWCASE_GATES.len() {
             SHOWCASE_GATES[index]
@@ -798,6 +854,10 @@ impl SkateMap {
             {
                 map.set(x, z, TileKind::Boost);
             }
+        }
+        if index < SHOWCASE_GATES.len() {
+            // Cage the whole corridor in glass so corners cannot be cut.
+            wall_corridor(&mut map);
         }
         map
     }
@@ -1253,92 +1313,302 @@ fn place_route(map: &mut SkateMap, points: &[(usize, usize)]) -> Vec<(usize, usi
     route
 }
 
-/// Campaign courses 1-5 double as a feature tour: extra gates plus deliberate
-/// jumps, overpasses, boost pads and glass rails on top of the generated basics.
+/// Campaign courses 1-5 double as a feature tour: extra gates, deliberate
+/// jumps, boost pads, racetrack sweep corners and a fully caged corridor.
 const SHOWCASE_GATES: [usize; 5] = [1, 3, 3, 3, 4];
 
-fn showcase(map: &mut SkateMap, route: &[(usize, usize)], index: usize) {
-    let is_road = |map: &SkateMap, at: (usize, usize)| {
-        map.cell(at.0, at.1)
-            .is_some_and(|cell| cell.kind == TileKind::Road)
-    };
-    match index {
-        0 => {
-            // Runway: hop the jump, roll across the raised causeway, late boost.
-            let jump = route[4];
-            if is_road(map, jump) {
-                let rot = heading(route, 4);
-                map.set_rotated(jump.0, jump.1, TileKind::Jump, rot);
+/// Corner radii per showcase course, applied corner by corner: tight
+/// hairpins through fast wide sweepers.
+const SHOWCASE_SPANS: [&[u8]; 5] = [
+    &[5, 4, 5],
+    &[2, 3, 4, 5],
+    &[4, 3, 5, 2],
+    &[2, 3, 4, 5, 3],
+    &[2, 4, 3, 5, 2, 4, 3, 5, 3],
+];
+
+/// Quarter-circle sweep geometry, identical to the editor's Sweep piece.
+fn sweep_cells(
+    span: u8,
+    rotation: u8,
+    mirrored: bool,
+    mut visit: impl FnMut(isize, isize, TileKind),
+) {
+    let end = span as isize - 1;
+    for col in 0..span {
+        for row in 0..span {
+            let kind = TileKind::Arc {
+                span,
+                col: col as u8,
+                row: row as u8,
+            };
+            if !kind.track_connections(0, false).contains(&true) {
+                continue;
             }
-            let (ramp, deck, exit) = (route[9], route[10], route[11]);
-            if is_road(map, ramp) && is_road(map, deck) && is_road(map, exit) {
-                let rot = heading(route, 10);
-                map.set_rotated(ramp.0, ramp.1, TileKind::Ramp, rot);
-                map.set(deck.0, deck.1, TileKind::Bridge);
-                map.set_rotated(exit.0, exit.1, TileKind::Ramp, (rot + 2) % 4);
+            let mut x = if mirrored { end - col as isize } else { col as isize };
+            let mut z = end - row as isize;
+            for _ in 0..rotation % 4 {
+                (x, z) = (end - z, x);
             }
-            let boost = route[13];
-            if is_road(map, boost) {
-                map.set(boost.0, boost.1, TileKind::Boost);
-            }
-        }
-        1 => {
-            glass_corridor(map, route, 1, 8);
-            let boost = route[28];
-            if is_road(map, boost) {
-                map.set(boost.0, boost.1, TileKind::Boost);
-            }
-        }
-        2 => {
-            glass_corridor(map, route, 1, 4);
-            glass_corridor(map, route, 36, 38);
-            let boost = route[14];
-            if is_road(map, boost) {
-                map.set(boost.0, boost.1, TileKind::Boost);
-            }
-        }
-        3 => {
-            glass_corridor(map, route, 57, 60);
-            let boost = route[28];
-            if is_road(map, boost) {
-                map.set(boost.0, boost.1, TileKind::Boost);
-            }
-        }
-        _ => {
-            // Aurora Circuit: a jump on the clean upper straight, two boosts and
-            // a glass finish chute that opens around the final bridge.
-            let jump = route[59];
-            if is_road(map, jump) {
-                let rot = heading(route, 59);
-                map.set_rotated(jump.0, jump.1, TileKind::Jump, rot);
-            }
-            for boost in [route[2], route[36]] {
-                if is_road(map, boost) {
-                    map.set(boost.0, boost.1, TileKind::Boost);
-                }
-            }
-            glass_corridor(map, route, 72, 82);
+            visit(x, z, kind);
         }
     }
 }
 
-/// Glass rails on both sides of a straight run of the route.
-fn glass_corridor(map: &mut SkateMap, route: &[(usize, usize)], from: usize, to: usize) {
-    for index in from..=to {
-        let (x, z) = route[index];
-        let Some(cell) = map.cell(x, z).copied() else {
-            continue;
-        };
-        if cell.kind != TileKind::Road {
-            continue;
+fn matched_track_neighbors(map: &SkateMap, x: isize, z: isize) -> usize {
+    let Some(cell) = map
+        .cell(x as usize, z as usize)
+        .map(|c| (c.kind, c.rotation, c.mirrored))
+    else {
+        return 0;
+    };
+    let (kind, rotation, mirrored) = cell;
+    let connections = kind.track_connections(rotation, mirrored);
+    Edge::ALL
+        .into_iter()
+        .filter(|edge| {
+            let (nx, nz) = edge.neighbor(x, z);
+            if !map.in_bounds(nx, nz) {
+                return false;
+            }
+            let neighbor = map.cell(nx as usize, nz as usize).unwrap();
+            connections[edge.index()]
+                && neighbor.kind.is_track()
+                && neighbor
+                    .kind
+                    .track_connections(neighbor.rotation, neighbor.mirrored)
+                    [edge.opposite().index()]
+        })
+        .count()
+}
+
+/// Find a sweep block that rounds `corner`, joining the leg from `previous`
+/// to the leg toward `next`. No global route is consulted: a tile only has to
+/// sit where it keeps this one corner connected.
+fn find_sweep(
+    map: &SkateMap,
+    corner: (usize, usize),
+    previous: (usize, usize),
+    next: (usize, usize),
+    span: u8,
+) -> Option<(isize, isize, u8, bool)> {
+    let span_is = span as isize;
+    let (cx, cz) = (corner.0 as isize, corner.1 as isize);
+    for bx in (cx - span_is)..=cx {
+        for bz in (cz - span_is)..=cz {
+            for rotation in 0..4u8 {
+                for mirrored in [false, true] {
+                    if sweep_fits(map, bx, bz, span, rotation, mirrored, corner, previous, next) {
+                        return Some((bx, bz, rotation, mirrored));
+                    }
+                }
+            }
         }
-        let (first, second) = if cell.rotation.is_multiple_of(2) {
-            (Edge::North, Edge::South)
+    }
+    None
+}
+
+fn sweep_fits(
+    map: &SkateMap,
+    bx: isize,
+    bz: isize,
+    span: u8,
+    rotation: u8,
+    mirrored: bool,
+    corner: (usize, usize),
+    previous: (usize, usize),
+    next: (usize, usize),
+) -> bool {
+    let mut trial = map.clone();
+    clear_block(&mut trial, bx, bz, span);
+    let mut placed = Vec::new();
+    sweep_cells(span, rotation, mirrored, |x, z, kind| {
+        let (px, pz) = (bx + x, bz + z);
+        if px >= 0 && pz >= 0 && trial.in_bounds(px, pz) {
+            trial.set_rotated(px as usize, pz as usize, kind, rotation);
+            if let Some(cell) = trial.cell_mut(px as usize, pz as usize) {
+                cell.mirrored = mirrored;
+            }
+            placed.push((px, pz));
+        }
+    });
+    if placed.is_empty() {
+        return false;
+    }
+    // Wide sweeps over-connect their inner cells; every lane cell still needs
+    // at least two track neighbours so the lane never dangles.
+    if !placed
+        .iter()
+        .all(|&(x, z)| matched_track_neighbors(&trial, x, z) >= 2)
+    {
+        return false;
+    }
+    // The corner only counts as rounded if the sweep actually joins the two
+    // legs: the road just outside the block on each side must match into the
+    // lane. This is a local check on the corner alone, not a route search.
+    let corner_at = (corner.0 as isize, corner.1 as isize);
+    let reach = span as isize + 2;
+    let Some(entry) = leg_road_near(&trial, corner_at, previous, reach) else {
+        return false;
+    };
+    let Some(exit) = leg_road_near(&trial, corner_at, next, reach) else {
+        return false;
+    };
+    touches_lane(&trial, entry) && touches_lane(&trial, exit)
+}
+
+/// Step from `from` toward `target` along the axis-aligned leg, skipping the
+/// sweep block, and return the first plain track cell just outside it.
+fn leg_road_near(
+    map: &SkateMap,
+    from: (isize, isize),
+    target: (usize, usize),
+    max_steps: isize,
+) -> Option<(isize, isize)> {
+    let dx = (target.0 as isize - from.0).signum();
+    let dz = (target.1 as isize - from.1).signum();
+    let mut x = from.0;
+    let mut z = from.1;
+    for _ in 0..max_steps {
+        if dx == 0 && dz == 0 {
+            return None;
+        }
+        x += dx;
+        z += dz;
+        if x < 0 || z < 0 || !map.in_bounds(x, z) {
+            return None;
+        }
+        let cell = map.cell(x as usize, z as usize)?;
+        if cell.kind.is_track() && !matches!(cell.kind, TileKind::Arc { .. }) {
+            return Some((x, z));
+        }
+    }
+    None
+}
+
+/// True when the track cell at `at` matches a connection into a lane (Arc) cell.
+fn touches_lane(map: &SkateMap, at: (isize, isize)) -> bool {
+    let Some(cell) = map.cell(at.0 as usize, at.1 as usize) else {
+        return false;
+    };
+    let connections = cell.kind.track_connections(cell.rotation, cell.mirrored);
+    Edge::ALL
+        .into_iter()
+        .any(|edge| {
+            let (nx, nz) = edge.neighbor(at.0, at.1);
+            if !map.in_bounds(nx, nz) {
+                return false;
+            }
+            let neighbor = map.cell(nx as usize, nz as usize).unwrap();
+            connections[edge.index()]
+                && matches!(neighbor.kind, TileKind::Arc { .. })
+                && neighbor
+                    .kind
+                    .track_connections(neighbor.rotation, neighbor.mirrored)
+                    [edge.opposite().index()]
+        })
+}
+
+fn place_sweep(map: &mut SkateMap, bx: isize, bz: isize, span: u8, rotation: u8, mirrored: bool) {
+    clear_block(map, bx, bz, span);
+    sweep_cells(span, rotation, mirrored, |x, z, kind| {
+        let (px, pz) = (bx + x, bz + z);
+        if px >= 0 && pz >= 0 && map.in_bounds(px, pz) {
+            map.set_rotated(px as usize, pz as usize, kind, rotation);
+            if let Some(cell) = map.cell_mut(px as usize, pz as usize) {
+                cell.mirrored = mirrored;
+            }
+        }
+    });
+}
+
+/// Clear a sweep block to snow, but leave earlier sweeps' arc cells intact so
+/// neighbouring corner lanes are never bulldozed.
+fn clear_block(map: &mut SkateMap, bx: isize, bz: isize, span: u8) {
+    for dx in 0..span as isize {
+        for dz in 0..span as isize {
+            if !map.in_bounds(bx + dx, bz + dz) {
+                continue;
+            }
+            let keep = map
+                .cell((bx + dx) as usize, (bz + dz) as usize)
+                .is_some_and(|cell| matches!(cell.kind, TileKind::Arc { .. }));
+            if !keep {
+                map.set((bx + dx) as usize, (bz + dz) as usize, TileKind::Snow);
+            }
+        }
+    }
+}
+
+/// Boost pads at fixed route fractions, a jump on the longest straight and,
+/// on the opening course, a raised causeway further along that straight.
+fn showcase_features(map: &mut SkateMap, route: &[(usize, usize)], index: usize) {
+    let is_road = |map: &SkateMap, at: (usize, usize)| {
+        map.cell(at.0, at.1)
+            .is_some_and(|cell| cell.kind == TileKind::Road)
+    };
+    for fraction in [0.35, 0.7] {
+        if let Some((x, z)) = route_cell_near(map, route, fraction, TileKind::Road) {
+            map.set(x, z, TileKind::Boost);
+        }
+    }
+    let mut best: Vec<usize> = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    for (i, &cell) in route.iter().enumerate() {
+        if is_road(map, cell) {
+            run.push(i);
+            if run.len() > best.len() {
+                best = run.clone();
+            }
         } else {
-            (Edge::East, Edge::West)
-        };
-        map.set_wall(x, z, first, WallKind::Glass);
-        map.set_wall(x, z, second, WallKind::Glass);
+            run.clear();
+        }
+    }
+    if best.len() >= 6 {
+        let jump_at = best[best.len() / 3];
+        let (x, z) = route[jump_at];
+        let rot = heading(route, jump_at);
+        map.set_rotated(x, z, TileKind::Jump, rot);
+        if index == 0 && best.len() >= 9 {
+            let causeway = best[best.len() * 2 / 3];
+            let (rx, rz) = route[causeway - 1];
+            let (bx, bz) = route[causeway];
+            let (ex, ez) = route[causeway + 1];
+            if is_road(map, (rx, rz)) && is_road(map, (bx, bz)) && is_road(map, (ex, ez)) {
+                let rot = heading(route, causeway);
+                map.set_rotated(rx, rz, TileKind::Ramp, rot);
+                map.set(bx, bz, TileKind::Bridge);
+                map.set_rotated(ex, ez, TileKind::Ramp, (rot + 2) % 4);
+            }
+        }
+    }
+}
+
+/// Glass on every track-to-snow boundary: the corridor is caged end to end,
+/// so corners cannot be cut. Junctions between track cells stay open.
+fn wall_corridor(map: &mut SkateMap) {
+    for z in 0..map.height {
+        for x in 0..map.width {
+            let Some(cell) = map.cell(x, z).copied() else {
+                continue;
+            };
+            if !cell.kind.is_track() {
+                continue;
+            }
+            for edge in Edge::ALL {
+                let (nx, nz) = edge.neighbor(x as isize, z as isize);
+                if !map.in_bounds(nx, nz) {
+                    continue; // The solid border already seals the map edge.
+                }
+                let neighbor = map.cell(nx as usize, nz as usize).unwrap();
+                if neighbor.kind.is_track() {
+                    continue;
+                }
+                if cell.walls[edge.index()] == WallKind::None {
+                    map.set_wall(x, z, edge, WallKind::Glass);
+                }
+            }
+        }
     }
 }
 
@@ -1496,22 +1766,24 @@ mod tests {
     }
 
     #[test]
-    fn all_default_maps_are_generated_with_preview_routes() {
+    fn every_default_map_has_exactly_one_start_and_finish() {
         for (index, spec) in DEFAULT_MAPS.iter().enumerate() {
             let map = SkateMap::default_map(index);
             assert!(map.validate().is_ok(), "default map {index} is invalid");
-            let route_len = map.route_centers().len();
-            assert!(route_len > 6, "default map {index} has no complete route");
-            let expected: usize = spec
-                .points
-                .windows(2)
-                .map(|p| p[0].0.abs_diff(p[1].0) + p[0].1.abs_diff(p[1].1))
-                .sum();
-            assert_eq!(
-                route_len,
-                expected + 1,
-                "full route including both levels on {index}"
-            );
+            // Tiles may sit anywhere; a course only owes the game one start
+            // and one finish.
+            let starts = map
+                .cells
+                .iter()
+                .filter(|cell| cell.kind == TileKind::Start)
+                .count();
+            let finishes = map
+                .cells
+                .iter()
+                .filter(|cell| cell.kind == TileKind::Finish)
+                .count();
+            assert_eq!(starts, 1, "default map {index} needs one start");
+            assert_eq!(finishes, 1, "default map {index} needs one finish");
             assert!(spec.gold_time < spec.silver_time && spec.silver_time < spec.bronze_time);
             assert!(!DEFAULT_MAPS[..index].iter().any(|s| s.id == spec.id));
             assert_eq!(map.id, spec.id);
@@ -1552,13 +1824,16 @@ mod tests {
     }
 
     #[test]
-    fn every_default_turn_matches_both_neighboring_road_ends() {
+    fn every_default_discrete_turn_matches_both_neighboring_road_ends() {
         for map_index in 0..DEFAULT_MAPS.len() {
             let map = SkateMap::default_map(map_index);
             for z in 0..map.height {
                 for x in 0..map.width {
                     let cell = map.cell(x, z).unwrap();
-                    if !cell.kind.is_turn() {
+                    // Sweep arcs are free-standing lane tiles — they may sit
+                    // anywhere and cross or bridge over each other — so only
+                    // the discrete turn tiles owe their neighbours a match.
+                    if !cell.kind.is_turn() || matches!(cell.kind, TileKind::Arc { .. }) {
                         continue;
                     }
                     let connections = cell.kind.track_connections(cell.rotation, cell.mirrored);

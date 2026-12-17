@@ -133,7 +133,7 @@ Editor grids, menu previews, replay maps, and 3D floors share procedural texture
 
 ## Records and ghosts
 
-The 1,000 km/h update uses rules version 4 for ranked runs. Version 2 and 3 stadium ghosts still play locally with their original physics, and medals and unlocks carry over. The eight fastest local runs per map are stored under `records/campaign-v2/` for campaign courses and `records/gates/` for custom maps. Legacy files directly under `records/` are left untouched. Press `1`-`8` in the in-race leaderboard to replay a run. Only current rules are accepted for ranking.
+The 1,000 km/h update uses rules version 5 for ranked runs. Version 2, 3 and 4 stadium ghosts still play locally with their original physics, and medals and unlocks carry over. The eight fastest local runs per map are stored under `records/campaign-v2/` for campaign courses and `records/gates/` for custom maps. Legacy files directly under `records/` are left untouched. Press `1`-`8` in the in-race leaderboard to replay a run. Only current rules are accepted for ranking.
 
 New runs store **inputs**, not positions. The game re-simulates them at 120 ticks per second to rebuild the ghost, gate splits, camera and heatmap. Seeking uses these rebuilt frames. In both replay views the primary skater's W and S lights show the recorded keys; LEFT and RIGHT show the combined mouse and assisted turn rate in degrees per second. Opposite turn keys cancel each other. Respawns keep elapsed ticks and gates, and do not draw a path across the teleport.
 
@@ -148,7 +148,7 @@ target/release/icebound-verify replays/summit-01-latest.json
 target/release/icebound-verify < replays/summit-01-latest.json
 ```
 
-This build needs no window, audio or game files. Exit code 0 returns `{"verified":true,"result":{"rules":4,"map_id":"summit-01","ticks":3080,"hz":120,"seconds":25.66666603088379,"gates":1}}` for a straight W run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
+This build needs no window, audio or game files. Exit code 0 returns `{"result":{"gates":1,"hz":120,"map_id":"summit-01","rules":5,"seconds":127.66666412353516,"ticks":15320},"verified":true}` for a recorded run. Rejections return `{"verified":false,"error":"..."}` and a nonzero exit code. Rank by **ticks**, not display rounding. The same verifier is available to Rust callers as `icebound::race::verify(&bytes)`. Nothing is uploaded automatically.
 
 The JSON contains `rules`, `map_id`, a `layout` compatibility tag, pre-start `aim` and `inputs`. Each input is `[repeat_count, {"keys":[W,S,left,right],"look":[yaw,pitch],"respawn":false}]` with boolean keys. Angles are integer microradians; `aim` is relative to spawn, `look` is per tick after sensitivity but before assists. Pausing generates no ticks. Change the rules version whenever the physics or input format changes.
 
